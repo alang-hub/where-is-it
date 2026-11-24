@@ -12,15 +12,27 @@ import {
   TextInput,
   Alert,
 } from 'react-native';
+import * as ImageManipulator from 'expo-image-manipulator';
+import * as ImagePicker from 'expo-image-picker';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
-import { theme, palette } from '../src/theme';
+import { theme, palette, CATEGORIES } from '../src/theme';
 import { LocationBanner } from '../src/components/ItemCard';
 import { Skeleton, PrimaryButton, GhostButton, Divider } from '../src/components/ui';
 import { api, photoUrl, type Item, type HistoryEntry } from '../src/api';
 import { usePlaces } from '../src/store';
 import { writeOrQueue } from '../src/sync';
+
+/** 本地压到 1600px，与录入时一致 */
+async function shrink(uri: string): Promise<{ uri: string; name: string; type: string }> {
+  const m = await ImageManipulator.manipulateAsync(
+    uri,
+    [{ resize: { width: 1600 } }],
+    { compress: 0.8, format: ImageManipulator.SaveFormat.WEBP },
+  );
+  return { uri: m.uri, name: `item-${Date.now()}.webp`, type: 'image/webp' };
+}
 
 /** 事件类型 → 人话 + 圆点颜色 */
 function describeEvent(e: HistoryEntry): { label: string; icon: string; color: string } {
@@ -69,6 +81,14 @@ export default function ItemDetail() {
   const [lendTo, setLendTo] = useState('');
   const [busy, setBusy] = useState(false);
 
+  // 编辑信息
+  const [editOpen, setEditOpen] = useState(false);
+  const [editName, setEditName] = useState('');
+  const [editNote, setEditNote] = useState('');
+  const [editCategory, setEditCategory] = useState('其他');
+  const [saving, setSaving] = useState(false);
+  const [photoBusy, setPhotoBusy] = useState(false);
+
   const load = useCallback(async () => {
     if (!id) return;
     setErr(null);
@@ -90,8 +110,66 @@ export default function ItemDetail() {
     }, [load]),
   );
 
-  async function doMove(toPlaceId: string) {
-    setBusy(true);
+  /** 打开编辑框，用当前值预填 */
+  function openEdit() {
+    if (!item) return;
+    setEditName(item.name);
+    setEditNote(item.note ?? '');
+    setEditCategory(item.category);
+    setEditOpen(true);
+  }
+
+  async function saveEdit() {
+    const n = editName.trim();
+    if (!n) {
+      Alert.alert('名字不能空', '写一个能认出来的名字。');
+      return;
+    }
+    setSaving(true);
+    try {
+      const r = await api.updateItem(id!, {
+        name: n,
+        category: editCategory,
+        note: editNote.trim() ? editNote.trim() : null,
+      });
+      setItem(r.item);
+      setEditOpen(false);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    } catch (e) {
+      Alert.alert('没改成', e instanceof Error ? e.message : '未知错误');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  /** 换照片：直接从相册挑，服务端按内容哈希去重 */
+  async function pickNewPhoto() {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('没有相册权限', '去系统设置里给「东西放哪了」打开相册权限。');
+        return;
+      }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.9,
+      });
+      if (result.canceled || !result.assets[0]) return;
+
+      setPhotoBusy(true);
+      const file = await shrink(result.assets[0].uri);
+      const r = await api.replacePhoto(id!, file);
+      setItem(r.item);
+      photoUrl(r.item.photo).then(setImgUrl);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    } catch (e) {
+      Alert.alert('换不了', e instanceof Error ? e.message : '未知错误');
+    } finally {
+      setPhotoBusy(false);
+    }
+  }
+
+  async function doMove(toPlaceId: string) {    setBusy(true);
     try {
       const r = await writeOrQueue(
         () => api.moveItem(id!, toPlaceId),
@@ -271,6 +349,13 @@ export default function ItemDetail() {
           </Pressable>
           <View style={{ flex: 1 }} />
           <Pressable
+            onPress={openEdit}
+            hitSlop={12}
+            style={({ pressed }) => ({ opacity: pressed ? 0.5 : 1, marginRight: 18 })}
+          >
+            <Text style={{ fontSize: 15, color: p.primary }}>修改</Text>
+          </Pressable>
+          <Pressable
             onPress={confirmDiscard}
             hitSlop={12}
             style={({ pressed }) => ({ opacity: pressed ? 0.5 : 1, marginRight: 18 })}
@@ -282,18 +367,30 @@ export default function ItemDetail() {
           </Pressable>
         </View>
 
-        {/* 大图：照片是主角 */}
-        {imgUrl ? (
-          <Image
-            source={{ uri: imgUrl }}
-            style={{ width: '100%', aspectRatio: 4 / 3, backgroundColor: p.border }}
-            resizeMode="cover"
-          />
-        ) : (
-          <View style={{ width: '100%', aspectRatio: 4 / 3, backgroundColor: dark ? '#2A251D' : '#EDE9E4', alignItems: 'center', justifyContent: 'center' }}>
-            <Text style={{ fontSize: 44, opacity: 0.2 }}>📦</Text>
+        {/* 大图：照片是主角。点图可以换一张 */}
+        <Pressable onPress={pickNewPhoto} disabled={photoBusy} style={({ pressed }) => ({ opacity: pressed ? 0.88 : 1 })}>
+          {imgUrl ? (
+            <Image
+              source={{ uri: imgUrl }}
+              style={{ width: '100%', aspectRatio: 4 / 3, backgroundColor: p.border }}
+              resizeMode="cover"
+            />
+          ) : (
+            <View style={{ width: '100%', aspectRatio: 4 / 3, backgroundColor: dark ? '#2A251D' : '#EDE9E4', alignItems: 'center', justifyContent: 'center' }}>
+              <Text style={{ fontSize: 44, opacity: 0.2 }}>📦</Text>
+              <Text style={{ fontSize: 12, color: p.textMuted, marginTop: 10 }}>点一下，从相册选张图</Text>
+            </View>
+          )}
+
+          {/* 换图入口一直在，不藏在菜单里 */}
+          <View style={[styles.photoHint, { backgroundColor: 'rgba(0,0,0,0.5)' }]}>
+            {photoBusy ? (
+              <ActivityIndicator size="small" color="#FFF" />
+            ) : (
+              <Text style={{ fontSize: 11, color: '#FFF' }}>{imgUrl ? '换一张' : '加一张照片'}</Text>
+            )}
           </View>
-        )}
+        </Pressable>
 
         <View style={{ paddingHorizontal: 20, marginTop: 18 }}>
           {/* 名称 + 元信息 */}
@@ -306,6 +403,8 @@ export default function ItemDetail() {
             <Text style={{ fontSize: 13, color: p.textMuted }}>
               {item.last_at ? `${relTime(item.last_at)}放入` : '还没有位置记录'}
             </Text>
+            <Text style={{ fontSize: 13, color: p.textFaint }}>·</Text>
+            <Text style={{ fontSize: 12, color: p.textMuted }}>{item.creator_name}记的</Text>
             {item.name_source !== 'manual' ? (
               <>
                 <Text style={{ fontSize: 13, color: p.textFaint }}>·</Text>
@@ -474,6 +573,95 @@ export default function ItemDetail() {
           </View>
         </View>
       </Modal>
+
+      {/* ── 修改信息 ── */}
+      <Modal visible={editOpen} transparent animationType="slide" onRequestClose={() => setEditOpen(false)}>
+        <Pressable
+          style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'flex-end' }}
+          onPress={() => setEditOpen(false)}
+        >
+          <Pressable
+            style={{
+              backgroundColor: p.card,
+              borderTopLeftRadius: theme.radius.xl,
+              borderTopRightRadius: theme.radius.xl,
+              paddingHorizontal: 22,
+              paddingTop: 20,
+              paddingBottom: 30,
+              maxHeight: '88%',
+            }}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <ScrollView keyboardShouldPersistTaps="handled">
+              <Text style={{ fontSize: 17, fontWeight: '600', color: p.text, marginBottom: 16 }}>
+                修改信息
+              </Text>
+
+              <Text style={{ fontSize: 12, color: p.textMuted, marginBottom: 7 }}>名字</Text>
+              <TextInput
+                value={editName}
+                onChangeText={setEditName}
+                placeholder="东西叫什么"
+                placeholderTextColor={p.textMuted}
+                style={[styles.editInput, { color: p.text, borderColor: p.border, backgroundColor: dark ? '#2A251D' : '#FAF8F5' }]}
+              />
+
+              <Text style={{ fontSize: 12, color: p.textMuted, marginTop: 14, marginBottom: 7 }}>
+                补充说明
+              </Text>
+              <TextInput
+                value={editNote}
+                onChangeText={setEditNote}
+                placeholder="什么颜色、什么型号、放在哪一格"
+                placeholderTextColor={p.textMuted}
+                multiline
+                textAlignVertical="top"
+                style={[
+                  styles.editInput,
+                  {
+                    height: 84,
+                    paddingTop: 11,
+                    color: p.text,
+                    borderColor: p.border,
+                    backgroundColor: dark ? '#2A251D' : '#FAF8F5',
+                  },
+                ]}
+              />
+
+              <Text style={{ fontSize: 12, color: p.textMuted, marginTop: 14, marginBottom: 9 }}>
+                分类
+              </Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                {CATEGORIES.map((c) => {
+                  const active = c === editCategory;
+                  return (
+                    <Pressable
+                      key={c}
+                      onPress={() => setEditCategory(c)}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 14,
+                        paddingVertical: 9,
+                        borderRadius: theme.radius.sm,
+                        backgroundColor: active ? p.primary : dark ? '#2A251D' : '#F5F1EB',
+                        opacity: pressed ? 0.7 : 1,
+                      })}
+                    >
+                      <Text style={{ fontSize: 13, color: active ? '#FFF' : p.text, fontWeight: active ? '600' : '400' }}>
+                        {c}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 22 }}>
+                <GhostButton label="取消" onPress={() => setEditOpen(false)} dark={dark} style={{ flex: 1 }} />
+                <PrimaryButton label="保存" onPress={saveEdit} loading={saving} dark={dark} style={{ flex: 1 }} />
+              </View>
+            </ScrollView>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -494,5 +682,22 @@ const styles = StyleSheet.create({
     paddingTop: 12,
     paddingBottom: 26,
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  photoHint: {
+    position: 'absolute',
+    right: 12,
+    bottom: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: theme.radius.full,
+    minWidth: 52,
+    alignItems: 'center',
+  },
+  editInput: {
+    height: 46,
+    borderRadius: theme.radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 13,
+    fontSize: 15,
   },
 });

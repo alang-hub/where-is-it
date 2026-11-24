@@ -271,6 +271,8 @@ export interface Item {
   name_source: 'ai' | 'manual' | 'ai_edited';
   ai_confidence: number | null;
   created_at: number;
+  /** 上传人昵称（服务端 LEFT JOIN users 得到） */
+  creator_name: string;
   /** 软删除时间戳；非空表示已删除 */
   deleted_at: number | null;
 }
@@ -300,9 +302,27 @@ export interface AskResult {
   cached?: boolean;
 }
 
+/** 多轮对话的一轮 */
+export interface ChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface ChatResult {
+  answer: string;
+  items: Item[];
+  suggestions: Item[];
+  degraded: boolean;
+  reason: string | null;
+  /** 命中的记录数，0 表示确实没找到 */
+  matched: number;
+}
+
 export interface DraftItem {
   name: string;
   category: string;
+  /** 详细说明：颜色、型号、放在哪个格子——比名称更能帮人回忆 */
+  note: string;
   confidence: number;
   /** 来源：AI 预填还是手动添加 */
   source: 'ai' | 'manual';
@@ -395,7 +415,16 @@ export const api = {
   item: (id: string) => request<{ item: Item; history: HistoryEntry[] }>(`/api/items/${id}`),
 
   createItems: (input: {
-    items: { name: string; category: string; name_source?: string; category_source?: string; ai_confidence?: number; ai_raw?: string }[];
+    items: {
+      name: string;
+      category: string;
+      /** 详细说明，随记录一起入库并参与检索 */
+      note?: string | null;
+      name_source?: string;
+      category_source?: string;
+      ai_confidence?: number;
+      ai_raw?: string;
+    }[];
     place_id: string;
     photo?: { uri: string; name: string; type: string };
   }) => {
@@ -411,6 +440,17 @@ export const api = {
 
   updateItem: (id: string, patch: Partial<Pick<Item, 'name' | 'category' | 'note'>>) =>
     request<{ item: Item }>(`/api/items/${id}`, { method: 'PATCH', body: patch }),
+
+  /** 换一张照片（只换图，不动其他字段） */
+  replacePhoto: (id: string, photo: { uri: string; name: string; type: string }) => {
+    const form = new FormData();
+    form.append('photo', photo as unknown as Blob);
+    return request<{ item: Item; deduped: boolean }>(`/api/items/${id}/photo`, {
+      method: 'POST',
+      form,
+      timeout: 20000,
+    });
+  },
 
   deleteItem: (id: string) => request<{ ok: boolean }>(`/api/items/${id}`, { method: 'DELETE' }),
 
@@ -448,6 +488,25 @@ export const api = {
 
   ask: (q: string) =>
     request<AskResult>('/api/ai/ask', { method: 'POST', body: { q }, timeout: 30000 }),
+
+  /**
+   * 多轮对话
+   * 带上历史，这样「那个呢」「还有别的吗」能接住。
+   * 服务端保证即使 AI 挂了也返回本地确定性回答。
+   */
+  chat: (q: string, history: ChatTurn[]) =>
+    request<ChatResult>('/api/ai/chat', {
+      method: 'POST',
+      body: { q, history: history.slice(-12) },
+      timeout: 40000,
+    }),
+
+  /** 改昵称 */
+  renameMe: (name: string) =>
+    request<{ user: { id: number; name: string; role: string }; unchanged?: boolean }>('/api/auth/me', {
+      method: 'PATCH',
+      body: { name },
+    }),
 
   aiStats: () =>
     request<{

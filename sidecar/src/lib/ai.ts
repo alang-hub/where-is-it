@@ -369,6 +369,106 @@ export async function composeAnswer(
   }
 }
 
+/* ────────────────────────── 多轮对话 ────────────────────────── */
+
+export interface ChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface ChatContextItem {
+  name: string;
+  path: string;
+  category: string;
+  note: string | null;
+  is_lent: boolean;
+  lent_to: string | null;
+  creator_name: string;
+}
+
+const CHAT_SYSTEM_PROMPT = `你是这个家里的物品管家，帮人回忆「东西放哪了」。
+
+规则：
+1. 只依据下面给出的「检索结果」回答。结果里没有的东西，就说没找到，绝不编造位置。
+2. 回答要短，像家人说话：先说在哪，必要时补一句提示。不要用「根据检索结果」「我查了一下」这类开场。
+3. 如果用户问的东西和结果只是有点像（比如问"充电器"，结果里只有"充电线"），要指出差别，不要含糊混过去。
+4. 用户连续追问时（"那个呢？""在几楼？"），结合上面的对话理解他指的是什么。
+5. 如果用户问的是「某个位置里有什么」「一共有几件」这类问题，直接按结果数出来。
+6. 拿不准就说"没找到，要不换个叫法？"，不要猜。`;
+
+/**
+ * 多轮对话回答
+ *
+ * 与单轮 composeAnswer 的区别：这条路会带上历史对话，
+ * 所以「那个呢」「还有呢」这类省略句也能接住。
+ * 检索仍然在服务端做（结果由调用方传入），模型只负责措辞——
+ * 这样即使模型胡编，事实来源也还是数据库。
+ *
+ * 失败时返回本地确定性回答，绝不返回空字符串。
+ */
+export async function chatAnswer(
+  cfg: AiConfig,
+  question: string,
+  history: ChatTurn[],
+  hits: ChatContextItem[],
+): Promise<{ answer: string; degraded: boolean; reason?: string }> {
+  const localAnswer = (): string => {
+    if (hits.length === 0) return '没找到。换个叫法试试，或者先把东西拍一张记下来。';
+    const top = hits[0]!;
+    const where = top.path || '还没记位置';
+    const extra = hits.length > 1 ? `另外还有 ${hits.length - 1} 件相关。` : '';
+    if (top.is_lent && top.lent_to) {
+      return `${top.name}借给${top.lent_to}了，平时放在${where}。${extra}`;
+    }
+    return `${top.name}在${where}。${extra}`;
+  };
+
+  const contextText = hits.length
+    ? hits
+        .map(
+          (h, i) =>
+            `${i + 1}. ${h.name}｜分类 ${h.category}｜位置 ${h.path || '未记录'}` +
+            (h.note ? `｜备注 ${h.note}` : '') +
+            (h.is_lent ? `｜已借给${h.lent_to}` : '') +
+            `｜由${h.creator_name}记录`,
+        )
+        .join('\n')
+    : '（空——库里没有任何匹配的记录）';
+
+  if (!cfg.apiKey) {
+    return { answer: localAnswer(), degraded: true, reason: '未配置 AI 密钥' };
+  }
+
+  try {
+    // 历史只取最近 6 轮：太长反而稀释当前问题的权重，也多花钱
+    const trimmed = history.slice(-12).filter((t) => t.content.trim());
+
+    const content = await chat(
+      cfg,
+      cfg.chatModel,
+      [
+        { role: 'system', content: CHAT_SYSTEM_PROMPT },
+        ...trimmed.map((t) => ({ role: t.role, content: t.content })),
+        {
+          role: 'user',
+          content: `检索结果：\n${contextText}\n\n我的问题：${question}`,
+        },
+      ],
+      400,
+    );
+
+    const answer = content.trim();
+    if (!answer) return { answer: localAnswer(), degraded: true, reason: 'AI 返回空内容' };
+    return { answer, degraded: false };
+  } catch (e) {
+    return {
+      answer: localAnswer(),
+      degraded: true,
+      reason: e instanceof Error ? e.message : 'AI 调用失败',
+    };
+  }
+}
+
 /** 每日调用配额检查：统计当天真实发生的 AI 请求数 */
 export function checkDailyQuota(db: import('../db/index.ts').DB, limit: number): { allowed: boolean; used: number } {
   const dayStart = new Date();

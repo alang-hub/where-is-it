@@ -11,9 +11,11 @@ import {
   Animated,
   Dimensions,
   Platform,
+  Image,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImageManipulator from 'expo-image-manipulator';
+import * as ImagePicker from 'expo-image-picker';
 import { useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
@@ -28,14 +30,30 @@ const { height: SCREEN_H } = Dimensions.get('window');
 /** 上次入库用的位置，跨会话记住 */
 const LAST_PLACE_KEY = 'scan.last_place_id';
 
+/** 本地压到 1600px：上传快、省钱、不占 NAS 磁盘 */
+async function shrink(uri: string): Promise<{ uri: string; name: string; type: string }> {
+  const manipulated = await ImageManipulator.manipulateAsync(
+    uri,
+    [{ resize: { width: 1600 } }],
+    { compress: 0.8, format: ImageManipulator.SaveFormat.WEBP },
+  );
+  return {
+    uri: manipulated.uri,
+    name: `scan-${Date.now()}.webp`,
+    type: 'image/webp',
+  };
+}
+
 /**
  * 拍照入库 —— 整个应用最关键的页面。
  *
  * 设计要点：
- * 1. 快门后不跳页。相机保持活着，识别结果以底部抽屉滑上来。
+ * 1. 快门后不跳页。相机保持活着，结果以底部抽屉滑上来。
  *    这样可以连续拍一个房间的多个抽屉，不用反复进出。
- * 2. 抽屉里是「可编辑的预填表单」，AI 只是填好初稿，人确认过才算数。
- * 3. 永远有「跳过 AI」和「手动添加一件」两个出口。
+ * 2. 抽屉里每条记录 = 照片 + 名称 + 详细说明 + 位置。
+ *    AI 只填「名称和分类」；「长什么样、放哪一格」永远由人来写——
+ *    这件事模型根本看不见，猜出来的比空着更误导。
+ * 3. 永远有「跳过 AI」「手动添加」「从相册选」三个出口。
  */
 export default function ScanScreen() {
   const dark = useColorScheme() === 'dark';
@@ -49,12 +67,14 @@ export default function ScanScreen() {
   const {
     drafts,
     placeId,
+    photo,
     recognizing,
     aiUnavailableReason,
     setPlace,
     startRecognition,
     renameDraft,
     recategorizeDraft,
+    annotateDraft,
     removeDraft,
     addManualDraft,
     skipAi,
@@ -139,24 +159,43 @@ export default function ScanScreen() {
       const shot = await cameraRef.current.takePictureAsync({ quality: 0.85 });
       if (!shot) return;
 
-      // 本地压到 1600px，体积降到几百 KB：上传快、省钱、不占 NAS 磁盘
-      const manipulated = await ImageManipulator.manipulateAsync(
-        shot.uri,
-        [{ resize: { width: 1600 } }],
-        { compress: 0.8, format: ImageManipulator.SaveFormat.WEBP },
-      );
-
-      const file = {
-        uri: manipulated.uri,
-        name: `scan-${Date.now()}.webp`,
-        type: 'image/webp',
-      };
+      const file = await shrink(shot.uri);
 
       openSheet();
       await startRecognition(file, aiEnabled);
     } catch (e) {
       setErr(e instanceof Error ? e.message : '拍照失败');
       closeSheet();
+    }
+  }
+
+  /**
+   * 从相册选
+   *
+   * 存在的理由：东西已经收好了才想起来要记，这时候再摆回去拍一张很别扭。
+   * 相册里往往正好有当初拍的照片。
+   */
+  async function pickFromLibrary() {
+    setErr(null);
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        setErr('没有相册权限，去系统设置里打开一下');
+        return;
+      }
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.9,
+        allowsMultipleSelection: false,
+      });
+      if (result.canceled || !result.assets[0]) return;
+
+      const file = await shrink(result.assets[0].uri);
+      openSheet();
+      await startRecognition(file, aiEnabled);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '选照片失败');
     }
   }
 
@@ -177,7 +216,8 @@ export default function ScanScreen() {
       if (created.length === 1) {
         router.push(`/item/${created[0]!.id}`);
       } else {
-        router.push({ pathname: '/search', params: { q: '' } });
+        // 一批多件：回首页看刚进去的那些，比跳到一个空搜索页有用
+        router.push('/home');
       }
     } catch (e) {
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
@@ -280,6 +320,21 @@ export default function ScanScreen() {
           >
             <View style={styles.shutterInner} />
           </Pressable>
+
+          {/*
+            相册入口放在快门左边，和快门同一水平线。
+            不塞进角落的小图标：东西已经收好了才想记录时，
+            这条路径和拍照一样常用。
+          */}
+          <Pressable
+            onPress={pickFromLibrary}
+            style={({ pressed }) => [styles.libBtn, { opacity: pressed ? 0.6 : 1 }]}
+            accessibilityRole="button"
+            accessibilityLabel="从相册选照片"
+          >
+            <Text style={{ fontSize: 20 }}>🖼️</Text>
+          </Pressable>
+
           <Text style={{ color: 'rgba(255,255,255,0.55)', fontSize: 11, marginTop: 14 }}>
             对着抽屉或柜子拍一张
           </Text>
@@ -311,15 +366,65 @@ export default function ScanScreen() {
               {/* 抽屉标题 */}
               <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 20, paddingVertical: 10 }}>
                 <Text style={{ fontSize: 17, fontWeight: '600', color: p.text, flex: 1 }}>
-                  {recognizing ? '正在认…' : drafts.length > 0 ? `识别到 ${drafts.length} 件` : '放进什么？'}
+                  {recognizing
+                    ? '正在认…'
+                    : drafts.length > 0
+                      ? `这一格记 ${drafts.length} 件`
+                      : '这一格里有什么？'}
                 </Text>
                 <Pressable onPress={cancelAll} hitSlop={12}>
                   <Text style={{ fontSize: 17, color: p.textMuted }}>✕</Text>
                 </Pressable>
               </View>
 
+              {/*
+                照片 + 位置并排放在最上面。
+                这两个是「这条记录讲的是哪里」的锚点，必须先确认；
+                顺序换成「先填东西再选位置」的话，人容易一边填一边忘了自己拍的是哪个格子。
+              */}
+              <View style={styles.anchorRow}>
+                {photo ? (
+                  <Image source={{ uri: photo.uri }} style={styles.anchorPhoto} resizeMode="cover" />
+                ) : (
+                  <View
+                    style={[
+                      styles.anchorPhoto,
+                      { backgroundColor: p.border, alignItems: 'center', justifyContent: 'center' },
+                    ]}
+                  >
+                    <Text style={{ fontSize: 18, opacity: 0.3 }}>📷</Text>
+                  </View>
+                )}
+
+                <Pressable
+                  onPress={() => setPlacePickerOpen(true)}
+                  style={({ pressed }) => [
+                    styles.anchorPlace,
+                    { backgroundColor: dark ? '#2A251D' : '#F5F1EB', opacity: pressed ? 0.7 : 1 },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="选择存放位置"
+                >
+                  <Text style={{ fontSize: 11, color: p.textMuted, fontWeight: '600', letterSpacing: 0.5 }}>
+                    放在哪
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 14,
+                      color: currentPlace ? p.text : p.danger,
+                      fontWeight: '600',
+                      marginTop: 4,
+                    }}
+                    numberOfLines={2}
+                  >
+                    {currentPlace ? currentPlace.path : '点这里选位置'}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: p.primary, marginTop: 6 }}>换一个 ›</Text>
+                </Pressable>
+              </View>
+
               <ScrollView
-                style={{ maxHeight: SCREEN_H * 0.46 }}
+                style={{ maxHeight: SCREEN_H * 0.42 }}
                 contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 8, gap: 8 }}
                 keyboardShouldPersistTaps="handled"
               >
@@ -342,15 +447,17 @@ export default function ScanScreen() {
                   </View>
                 ) : null}
 
-                {/* 可编辑的预填行 */}
+                {/* 可编辑的预填行：名称 + 分类 + 详细说明 */}
                 {drafts.map((d, i) => (
                   <DraftItemRow
                     key={`${i}-${d.source}`}
                     draft={d}
                     index={i}
+                    photoUri={photo?.uri ?? null}
                     dark={dark}
                     onChangeName={renameDraft}
                     onChangeCategory={recategorizeDraft}
+                    onChangeNote={annotateDraft}
                     onRemove={removeDraft}
                   />
                 ))}
@@ -363,7 +470,7 @@ export default function ScanScreen() {
                   </View>
                 ) : null}
 
-                {/* 两个出口永远都在 */}
+                {/* 三个出口永远都在 */}
                 <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
                   <Pressable
                     onPress={addManualDraft}
@@ -372,7 +479,7 @@ export default function ScanScreen() {
                       { borderColor: p.border, opacity: pressed ? 0.6 : 1 },
                     ]}
                   >
-                    <Text style={{ fontSize: 13, color: p.textMuted }}>+ 手动添加一件</Text>
+                    <Text style={{ fontSize: 13, color: p.textMuted }}>+ 再加一件</Text>
                   </Pressable>
 
                   {recognizing ? (
@@ -389,21 +496,19 @@ export default function ScanScreen() {
                 </View>
               </ScrollView>
 
-              {/* 位置 + 提交 */}
+              {/*
+                提交条
+                位置已经在上面「照片 + 放在哪」那块选过了，这里不再重复一遍，
+                只留一句实时摘要，让用户在按下之前确认「记几件、记到哪里」。
+              */}
               <View style={{ paddingHorizontal: 20, paddingTop: 12, gap: 10 }}>
-                <Pressable
-                  onPress={() => setPlacePickerOpen(true)}
-                  style={({ pressed }) => [
-                    styles.placeRow,
-                    { backgroundColor: dark ? '#2A251D' : '#F5F1EB', opacity: pressed ? 0.7 : 1 },
-                  ]}
-                >
-                  <Text style={{ fontSize: 12, color: p.textMuted, marginRight: 8 }}>放进</Text>
-                  <Text style={{ fontSize: 14, color: p.text, fontWeight: '500', flex: 1 }} numberOfLines={1}>
-                    {currentPlace ? currentPlace.path : '选择位置'}
-                  </Text>
-                  <Text style={{ fontSize: 11, color: p.textMuted }}>▾</Text>
-                </Pressable>
+                <Text style={{ fontSize: 12, color: p.textMuted }}>
+                  {validCount > 0 && currentPlace
+                    ? `把 ${validCount} 件记到「${currentPlace.path}」`
+                    : validCount === 0
+                      ? '还没填东西的名字'
+                      : '还没选位置'}
+                </Text>
 
                 <PrimaryButton
                   label={validCount > 0 ? `入库 ${validCount} 件` : '入库'}
@@ -498,6 +603,35 @@ const styles = StyleSheet.create({
   shutterArea: {
     alignItems: 'center',
     paddingBottom: 30,
+  },
+  libBtn: {
+    position: 'absolute',
+    right: 34,
+    bottom: 42,
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  anchorRow: {
+    flexDirection: 'row',
+    gap: 10,
+    paddingHorizontal: 20,
+    paddingBottom: 10,
+  },
+  anchorPhoto: {
+    width: 74,
+    height: 74,
+    borderRadius: theme.radius.md,
+  },
+  anchorPlace: {
+    flex: 1,
+    borderRadius: theme.radius.md,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    justifyContent: 'center',
   },
   shutter: {
     width: 74,

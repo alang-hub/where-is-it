@@ -146,6 +146,10 @@ export default function AddTextScreen() {
         items: validRows.map((r) => ({
           name: r.name.trim(),
           category: r.category,
+          // 详细说明之前在这里被丢掉了：界面收了一行「备注（可选）」，
+          // 提交时没带上，用户写的东西直接消失。
+          // 而且它参与检索（FTS + 模糊匹配），不存进去等于搜不到。
+          note: r.note.trim() ? r.note.trim() : null,
           name_source: 'manual',
           category_source: 'manual',
         })),
@@ -303,7 +307,7 @@ export default function AddTextScreen() {
                 <TextInput
                   value={r.note}
                   onChangeText={(t) => update(r.key, { note: t })}
-                  placeholder="备注（可选）"
+                  placeholder="补充说明（选填）：什么颜色、放在哪一格"
                   placeholderTextColor={p.textMuted}
                   style={{ flex: 1, fontSize: 13, color: p.textMuted, paddingVertical: 4 }}
                 />

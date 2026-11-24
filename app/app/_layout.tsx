@@ -82,6 +82,7 @@ export default function RootLayout() {
           options={{ presentation: 'modal', animation: 'slide_from_bottom' }}
         />
         <Stack.Screen name="home" />
+        <Stack.Screen name="chat" />
         <Stack.Screen name="item/[id]" />
         <Stack.Screen name="place/[id]" />
         <Stack.Screen name="search" />

@@ -62,6 +62,50 @@ export default function SettingsScreen() {
   const [newPin, setNewPin] = useState('');
   const [pinBusy, setPinBusy] = useState(false);
 
+  // 改昵称
+  const [nickOpen, setNickOpen] = useState(false);
+  const [nickname, setNickname] = useState('');
+  const [nickBusy, setNickBusy] = useState(false);
+
+  async function doRename() {
+    const n = nickname.trim();
+    if (!n) return;
+    setNickBusy(true);
+    try {
+      const r = await api.renameMe(n);
+      // store 里的 user 也要跟着变，否则别的页面还显示旧名字
+      useAuth.setState({ user: r.user });
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setNickOpen(false);
+    } catch (e) {
+      Alert.alert('改不了', e instanceof Error ? e.message : '未知错误');
+    } finally {
+      setNickBusy(false);
+    }
+  }
+
+  function confirmClearCache() {
+    Alert.alert(
+      '清理本地缓存？',
+      '只清这台手机上存的离线副本，NAS 上的记录一张都不会少。清理后离线时看不到内容，联网会自动重新下载。',
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '清理',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              await useSync.getState().clearAll();
+              Alert.alert('清好了', '联网后会自动重新下载。');
+            } catch (e) {
+              Alert.alert('没清成', e instanceof Error ? e.message : '未知错误');
+            }
+          },
+        },
+      ],
+    );
+  }
+
   async function doChangePin() {
     setPinBusy(true);
     try {
@@ -404,12 +448,21 @@ export default function SettingsScreen() {
         <View style={{ paddingHorizontal: 20, marginTop: 26 }}>
           <SectionTitle dark={dark}>账号</SectionTitle>
           <View style={[styles.card, { backgroundColor: p.card, borderColor: p.border }]}>
-            <View style={{ padding: 14 }}>
-              <Text style={{ fontSize: 14, color: p.text }}>{user?.name ?? '未登录'}</Text>
+            <Pressable
+              onPress={() => {
+                setNickname(user?.name ?? '');
+                setNickOpen(true);
+              }}
+              style={({ pressed }) => ({ padding: 14, opacity: pressed ? 0.6 : 1 })}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <Text style={{ fontSize: 14, color: p.text, flex: 1 }}>{user?.name ?? '未登录'}</Text>
+                <Text style={{ fontSize: 12, color: p.primary }}>改昵称</Text>
+              </View>
               <Text style={{ fontSize: 11, color: p.textMuted, marginTop: 3 }}>
-                {user?.role === 'owner' ? '管理员' : '家庭成员'}
+                {user?.role === 'owner' ? '管理员' : '家庭成员'} · 你记的东西会标上这个名字
               </Text>
-            </View>
+            </Pressable>
             <Divider dark={dark} />
             <Pressable
               onPress={() => setPinOpen(true)}
@@ -433,6 +486,23 @@ export default function SettingsScreen() {
             <Divider dark={dark} />
             <Pressable onPress={confirmLogout} style={({ pressed }) => ({ padding: 14, opacity: pressed ? 0.6 : 1 })}>
               <Text style={{ fontSize: 14, color: p.danger }}>退出登录</Text>
+            </Pressable>
+          </View>
+        </View>
+
+        {/* 本地缓存 */}
+        <View style={{ paddingHorizontal: 20, marginTop: 26 }}>
+          <SectionTitle dark={dark}>这台手机上存的</SectionTitle>
+          <View style={[styles.card, { backgroundColor: p.card, borderColor: p.border }]}>
+            <Pressable
+              onPress={confirmClearCache}
+              style={({ pressed }) => ({ padding: 14, opacity: pressed ? 0.6 : 1 })}
+            >
+              <Text style={{ fontSize: 14, color: p.text }}>清理本地缓存</Text>
+              <Text style={{ fontSize: 11, color: p.textMuted, marginTop: 3, lineHeight: 17 }}>
+                手机里存的是离线看的副本。清掉不影响 NAS 上的数据，
+                离线也能看的内容会在联网后重新下载。
+              </Text>
             </Pressable>
           </View>
         </View>
@@ -479,6 +549,42 @@ export default function SettingsScreen() {
                 onPress={doChangePin}
                 loading={pinBusy}
                 disabled={!oldPin.trim() || newPin.trim().length < 4}
+                dark={dark}
+                style={{ flex: 1 }}
+              />
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* 改昵称弹窗 */}
+      <Modal visible={nickOpen} transparent animationType="fade" onRequestClose={() => setNickOpen(false)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', alignItems: 'center', justifyContent: 'center', padding: 30 }}>
+          <View style={{ backgroundColor: p.card, borderRadius: theme.radius.xl, padding: 22, width: '100%' }}>
+            <Text style={{ fontSize: 17, fontWeight: '600', color: p.text, marginBottom: 6 }}>
+              改昵称
+            </Text>
+            <Text style={{ fontSize: 12, color: p.textMuted, marginBottom: 14, lineHeight: 18 }}>
+              一家人的记录混在一起，谁记的就靠这个名字区分。改完历史记录上的名字会一起变。
+            </Text>
+
+            <TextInput
+              value={nickname}
+              onChangeText={setNickname}
+              placeholder="比如：妈妈"
+              placeholderTextColor={p.textMuted}
+              maxLength={30}
+              autoFocus
+              style={[styles.pinInput, { color: p.text, borderColor: p.border, backgroundColor: dark ? '#2A251D' : '#FAF8F5' }]}
+            />
+
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 18 }}>
+              <GhostButton label="取消" onPress={() => setNickOpen(false)} dark={dark} style={{ flex: 1 }} />
+              <PrimaryButton
+                label="保存"
+                onPress={doRename}
+                loading={nickBusy}
+                disabled={!nickname.trim() || nickname.trim() === user?.name}
                 dark={dark}
                 style={{ flex: 1 }}
               />

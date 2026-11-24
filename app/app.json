@@ -15,7 +15,7 @@
       "deploymentTarget": "16.4",
       "infoPlist": {
         "NSCameraUsageDescription": "拍照记录东西放在哪里。",
-        "NSPhotoLibraryUsageDescription": "从相册选照片记录物品。",
+        "NSPhotoLibraryUsageDescription": "从相册选照片记录物品，或者给已有的记录换一张图。",
         "NSPhotoLibraryAddUsageDescription": "把物品照片保存到相册。",
         "NSMicrophoneUsageDescription": "用语音说一句话来录入物品名称，比打字快。",
         "NSSpeechRecognitionUsageDescription": "把你说的话转成文字，自动拆成多条物品。录音只在本机处理，不上传。",
@@ -29,6 +29,12 @@
         "expo-camera",
         {
           "cameraPermission": "拍照记录东西放在哪里。"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "从相册选照片记录物品，或者给已有的记录换一张图。"
         }
       ],
       [

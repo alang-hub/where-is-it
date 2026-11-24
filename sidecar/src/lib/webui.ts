@@ -115,6 +115,13 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
   .thumb img { width: 100%; height: 100%; object-fit: cover; }
   .name { font-weight: 500; font-size: 15px; }
   .path { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  /* 详细说明：比名字更长的自然语言，要能和位置区分开 */
+  .note {
+    font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.45;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .meta { font-size: 11px; color: var(--faint); margin-top: 4px; }
   .tag {
     font-size: 11px; padding: 2px 8px; border-radius: 20px;
     background: var(--primary-soft); color: var(--primary);
@@ -451,14 +458,38 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
       : it.last_type === "lost"
         ? '<span class="tag warn">丢了</span>'
         : "";
+    // 详细说明：比名字更容易让人想起「对，就是那个」
+    var note = it.note
+      ? '<div class="note">' + esc(it.note) + "</div>"
+      : "";
+    // 上传人 + 时间：一家人共用一份库，谁记的是有效信息
+    var meta =
+      '<div class="meta">' + esc(it.creator_name || "家人") +
+      (it.created_at ? " · " + esc(timeAgo(it.created_at)) : "") + "</div>";
     return (
       '<div class="item">' +
       thumb +
       '<div class="grow"><div class="name">' + esc(it.name) + "</div>" +
-      '<div class="path">' + esc(it.path || "还没放位置") + "</div></div>" +
+      '<div class="path">' + esc(it.path || "还没放位置") + "</div>" +
+      note + meta + "</div>" +
       tag +
       "</div>"
     );
+  }
+
+  /** 相对时间：比 "2026-11-24 11:20" 好读 */
+  function timeAgo(ts) {
+    var d = Date.now() - ts;
+    var min = Math.floor(d / 60000);
+    if (min < 1) return "刚刚";
+    if (min < 60) return min + " 分钟前";
+    var hr = Math.floor(min / 60);
+    if (hr < 24) return hr + " 小时前";
+    var day = Math.floor(hr / 24);
+    if (day === 1) return "昨天";
+    if (day < 30) return day + " 天前";
+    var dt = new Date(ts);
+    return dt.getMonth() + 1 + " 月 " + dt.getDate() + " 日";
   }
 
   async function renderAll() {

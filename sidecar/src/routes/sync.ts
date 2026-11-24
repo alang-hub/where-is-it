@@ -34,8 +34,9 @@ routes.get('/sync', (c) => {
   const items = itemIds.length
     ? (db
         .prepare(
-          `SELECT i.*, ic.place_id, ic.last_type, ic.last_at
+          `SELECT i.*, ic.place_id, ic.last_type, ic.last_at, u.name AS creator_name
            FROM items i LEFT JOIN item_current ic ON ic.item_id = i.id
+           LEFT JOIN users u ON u.id = i.created_by
            WHERE i.id IN (${itemIds.map(() => '?').join(',')})`,
         )
         .all(...itemIds) as (Record<string, unknown> & {
@@ -43,6 +44,7 @@ routes.get('/sync', (c) => {
         place_id: string | null;
         last_type: string | null;
         last_at: number | null;
+        creator_name: string | null;
       })[])
         .map((r) => {
           const chain = r.place_id ? getPlaceChain(db, r.place_id) : [];
@@ -55,6 +57,7 @@ routes.get('/sync', (c) => {
             place_chain: chain.map((p) => ({ id: p.id, name: p.name })),
             is_lent: !!openLend,
             lent_to: openLend?.to_person ?? null,
+            creator_name: r.creator_name || '家人',
           };
         })
     : [];

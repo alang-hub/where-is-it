@@ -61,6 +61,14 @@ export interface ItemWithLocation extends Item {
   place_chain: { id: string; name: string }[];
   is_lent: boolean;
   lent_to: string | null;
+  /**
+   * 上传人昵称。
+   *
+   * 一家人共用一份库，「这条是谁记的」是真实需求：
+   * 东西找不到时，先问记账的人往往比翻记录更快。
+   * 用 LEFT JOIN 取，不留冗余列，改名后历史记录自动跟着变。
+   */
+  creator_name: string;
 }
 
 /** 维护 FTS 索引（中文逐字切分） */
@@ -89,7 +97,7 @@ function deleteFts(db: DB, itemId: string): void {
  */
 function decorate(
   db: DB,
-  item: Item & { place_id?: string | null; last_type?: string | null; last_at?: number | null },
+  item: Item & { place_id?: string | null; last_type?: string | null; last_at?: number | null; creator_name?: string | null },
   cache?: PlaceChainCache,
   openLends?: Map<string, string>,
 ): ItemWithLocation {
@@ -113,6 +121,8 @@ function decorate(
     place_chain: chain.map((p) => ({ id: p.id, name: p.name })),
     is_lent: lentTo !== null,
     lent_to: lentTo,
+    // 上传人已注销时不能显示空白，退成「家人」比一片空白诚实
+    creator_name: item.creator_name || '家人',
   };
 }
 
@@ -150,9 +160,10 @@ export const ITEM_ALIVE_SUBQ = (alias = 'i') =>
    ))`;
 
 const ITEM_SELECT = `
-  SELECT i.*, ic.place_id, ic.last_type, ic.last_at
+  SELECT i.*, ic.place_id, ic.last_type, ic.last_at, u.name AS creator_name
   FROM items i
   LEFT JOIN item_current ic ON ic.item_id = i.id
+  LEFT JOIN users u ON u.id = i.created_by
 `;
 
 export function getItem(db: DB, id: string): ItemWithLocation | null {

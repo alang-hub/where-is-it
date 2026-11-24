@@ -163,6 +163,38 @@ routes.patch('/items/:id', async (c) => {
   return c.json({ item });
 });
 
+/**
+ * 更换照片
+ *
+ * 单独开一个接口，而不是塞进 PATCH /items/:id。
+ * 原因：换图必须走 multipart（要收二进制），而 PATCH 是纯 JSON，
+ * 混在一起会让「只改名字」这样的普通请求也被迫走文件解析。
+ *
+ * 上传成功后立刻回传新记录，客户端不用再拉一次详情。
+ */
+routes.post('/items/:id/photo', async (c) => {
+  const db = c.get('db');
+  const dataDir = c.get('dataDir');
+  const id = c.req.param('id');
+
+  const contentType = c.req.header('content-type') ?? '';
+  if (!contentType.includes('multipart/form-data')) {
+    return c.json({ error: '需要上传图片' }, 400);
+  }
+
+  const body = await c.req.parseBody();
+  const file = body['photo'];
+  if (!file || !(file instanceof File) || file.size === 0) {
+    return c.json({ error: '没有收到图片' }, 400);
+  }
+
+  const saved = await saveImage(dataDir, Buffer.from(await file.arrayBuffer()), file.type);
+  const item = tx(db, () =>
+    updateItem(db, id, { photo: saved.photo, thumb: saved.thumb }),
+  );
+  return c.json({ item, deduped: saved.deduped });
+});
+
 routes.delete('/items/:id', ownerOnly, (c) => {
   const db = c.get('db');
   tx(db, () => deleteItem(db, c.req.param('id')));

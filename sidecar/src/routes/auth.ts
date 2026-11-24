@@ -22,6 +22,7 @@ import type { DB } from '../db/index.ts';
 import { hashPin, verifyPin, newToken, hashToken, TOKEN_TTL_MS } from '../lib/auth.ts';
 import { now } from '../lib/id.ts';
 import { checkLoginAllowed, recordLoginFailure, clearLoginFailures } from '../lib/ratelimit.ts';
+import { deleteUser } from '../lib/users.ts';
 
 const routes = new Hono<AppEnv>();
 
@@ -269,6 +270,32 @@ routes.post('/logout-all', authMiddleware, (c) => {
 
 routes.get('/me', authMiddleware, (c) => c.json({ user: c.get('user') }));
 
+/**
+ * 改昵称
+ *
+ * 单独一个接口，不走「重建账号」。
+ * 昵称在物品的创建人上只存 user_id，改名后历史记录自动跟着变——
+ * 这也是当初没在 items 表冗余存名字的原因。
+ */
+routes.patch('/me', authMiddleware, async (c) => {
+  const db = c.get('db');
+  const me = c.get('user');
+  const body = (await c.req.json().catch(() => ({}))) as { name?: string };
+  const name = body.name?.trim();
+
+  if (!name) return c.json({ error: '昵称不能为空' }, 400);
+  if (name.length > 30) return c.json({ error: '昵称最多 30 个字' }, 400);
+  if (name === me.name) return c.json({ user: me, unchanged: true });
+
+  const dup = db.prepare('SELECT id FROM users WHERE name = ? AND id != ?').get(name, me.id) as
+    | { id: number }
+    | undefined;
+  if (dup) return c.json({ error: '这个名字已经有人用了' }, 409);
+
+  db.prepare('UPDATE users SET name = ? WHERE id = ?').run(name, me.id);
+  return c.json({ user: { ...me, name } });
+});
+
 /** 家庭成员列表（owner 可见，用于管理） */
 routes.get('/users', authMiddleware, ownerOnly, (c) => {
   const db = c.get('db');
@@ -276,29 +303,19 @@ routes.get('/users', authMiddleware, ownerOnly, (c) => {
   return c.json({ users: rows });
 });
 
-/** 删掉某个成员（不能删自己，也不能删最后一个 owner） */
+/**
+ * 删掉某个成员
+ *
+ * 不能连坐删掉他记的东西——所以他记过的记录要先解绑，
+ * 否则外键会挡住删除，接口直接 500。具体见 lib/users.ts。
+ */
 routes.delete('/users/:id', authMiddleware, ownerOnly, (c) => {
   const db = c.get('db');
   const me = c.get('user');
   const id = Number(c.req.param('id'));
   if (!Number.isInteger(id)) return c.json({ error: '参数不对' }, 400);
-  if (id === me.id) return c.json({ error: '不能删自己' }, 400);
 
-  const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(id) as
-    | { id: number; role: string }
-    | undefined;
-  if (!target) return c.json({ error: '这个人不存在' }, 404);
-
-  if (target.role === 'owner') {
-    const owners = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'owner'").get() as {
-      c: number;
-    };
-    if ((owners.c ?? 0) <= 1) {
-      return c.json({ error: '至少留一个管理员' }, 400);
-    }
-  }
-
-  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  deleteUser(db, id, me.id);
   return c.json({ ok: true });
 });
 

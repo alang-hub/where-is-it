@@ -8,27 +8,41 @@ import {
   useColorScheme,
   RefreshControl,
   TextInput,
+  ActivityIndicator,
 } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { theme, palette } from './src/theme';
-import { ItemCard, PlaceCard } from './src/components/ItemCard';
+import { PlaceCard } from './src/components/ItemCard';
+import { ItemRow } from './src/components/ItemRow';
 import { EmptyState, Skeleton, SectionTitle, PrimaryButton, GhostButton } from './src/components/ui';
 import { SyncBar } from './src/components/SyncBar';
+import { TabBar } from './src/components/TabBar';
 import { api, type Item, type PlaceNode } from './src/api';
-import { useAuth } from './src/store';
 import { useSync } from './src/sync';
 
+/**
+ * 首页
+ *
+ * 信息层级按「打开 App 最可能想干什么」排：
+ *   ① 问一句（搜索 / AI 对话）—— 找已有的东西
+ *   ② 记一笔（拍照 / 打字）—— 放新的东西
+ *   ③ 浏览（位置、全部记录）—— 没有明确目标时的兜底
+ *
+ * 全部记录按时间倒序铺开，缩略图 + 名字 + 位置三件套，
+ * 行尾 ⋯ 就地改/换图/删——录错了不用绕去详情页。
+ */
 export default function HomeScreen() {
   const dark = useColorScheme() === 'dark';
   const p = palette(dark);
   const router = useRouter();
-  const { user, logout } = useAuth();
   const { loadItems, loadPlaces, sync } = useSync();
 
   const [tree, setTree] = useState<PlaceNode[]>([]);
-  const [recent, setRecent] = useState<Item[]>([]);
+  const [items, setItems] = useState<Item[]>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -74,11 +88,14 @@ export default function HomeScreen() {
       // 在线优先，失败自动回落本地缓存
       const [treeData, itemsRes, st] = await Promise.all([
         loadPlaces(),
-        loadItems({ limit: 12 }),
+        loadItems({ limit: 30 }),
         api.stats().catch(() => null),
       ]);
       setTree(treeData);
-      setRecent(itemsRes.items);
+      // loadItems 不带游标，这里多要一次带游标的，为了能继续往下翻
+      const page = await api.items({ limit: 30 }).catch(() => null);
+      setItems(itemsRes.items);
+      setCursor(page?.next_cursor ?? null);
       if (st) setStats({ items: st.items, places: st.places, open_lends: st.open_lends });
     } catch (e) {
       setError(e instanceof Error ? e.message : '加载失败');
@@ -101,11 +118,31 @@ export default function HomeScreen() {
     await load();
   }
 
+  async function loadMore() {
+    if (!cursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const r = await api.items({ limit: 30, cursor });
+      setItems((prev) => {
+        // 服务端可能因为别人的改动返回重复项，按 id 去重
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...r.items.filter((x) => !seen.has(x.id))];
+      });
+      setCursor(r.next_cursor);
+    } catch {
+      /* 翻页失败不影响已经看到的内容 */
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
   function submitSearch() {
     const text = q.trim();
     if (!text) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    router.push({ pathname: '/search', params: { q: text } });
+    // 搜索框问的是「东西在哪」，这正好是 AI 对话最擅长的事，
+    // 直接带去对话页，问完还能接着追问
+    router.push({ pathname: '/chat', params: { q: text } });
     setQ('');
   }
 
@@ -115,7 +152,7 @@ export default function HomeScreen() {
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: p.bg }} edges={['top']}>
       <ScrollView
-        contentContainerStyle={{ paddingBottom: 110 }}
+        contentContainerStyle={{ paddingBottom: 170 }}
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={p.primary} />
         }
@@ -140,6 +177,7 @@ export default function HomeScreen() {
                 onPress={() => router.push('/settings')}
                 hitSlop={12}
                 style={({ pressed }) => ({ opacity: pressed ? 0.5 : 1, padding: 6 })}
+                accessibilityLabel="设置"
               >
                 <Text style={{ fontSize: 19 }}>⚙︎</Text>
               </Pressable>
@@ -190,7 +228,7 @@ export default function HomeScreen() {
                   key={`i-${name}`}
                   onPress={() => {
                     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                    router.push({ pathname: '/search', params: { q: name } });
+                    router.push({ pathname: '/chat', params: { q: name } });
                     setQ('');
                     setSuggestions(null);
                   }}
@@ -224,7 +262,7 @@ export default function HomeScreen() {
                 <Pressable
                   key={`c-${c.category}`}
                   onPress={() => {
-                    router.push({ pathname: '/search', params: { q: c.category } });
+                    router.push({ pathname: '/chat', params: { q: c.category } });
                     setQ('');
                     setSuggestions(null);
                   }}
@@ -307,13 +345,13 @@ export default function HomeScreen() {
           ) : topPlaces.length === 0 ? (
             <View style={{ paddingHorizontal: 20 }}>
               <Pressable
-                onPress={() => router.push('/places')}
+                onPress={() => router.push('/settings')}
                 style={({ pressed }) => [
                   styles.newPlaceHint,
                   { borderColor: p.border, opacity: pressed ? 0.6 : 1 },
                 ]}
               >
-                <Text style={{ fontSize: 13, color: p.textMuted }}>+ 先建一个房间或柜子</Text>
+                <Text style={{ fontSize: 13, color: p.textMuted }}>+ 先在设置里建一个房间</Text>
               </Pressable>
             </View>
           ) : (
@@ -336,31 +374,29 @@ export default function HomeScreen() {
           )}
         </View>
 
-        {/* 最近放进去 */}
+        {/* 全部记录：时间倒序，缩略图 + 名字 + 位置 */}
         <View style={{ marginTop: 28, paddingHorizontal: 20 }}>
           <SectionTitle
             dark={dark}
             right={
-              recent.length > 0 ? (
-                <Pressable onPress={() => router.push({ pathname: '/search', params: { q: '' } })}>
-                  <Text style={{ fontSize: 13, color: p.primary, fontWeight: '500' }}>全部</Text>
-                </Pressable>
+              items.length > 0 ? (
+                <Text style={{ fontSize: 12, color: p.textMuted }}>
+                  {items.length} 条
+                </Text>
               ) : undefined
             }
           >
-            刚放进去的
+            全部记录
           </SectionTitle>
 
           {loading ? (
-            <View style={styles.grid}>
-              {[0, 1, 2, 3, 4, 5].map((i) => (
-                <View key={i} style={styles.gridItem}>
-                  <Skeleton width="100%" height={0} radius={theme.radius.sm} dark={dark} style={{ aspectRatio: 1 }} />
-                </View>
+            <View style={{ gap: 9 }}>
+              {[0, 1, 2, 3].map((i) => (
+                <Skeleton key={i} width="100%" height={82} radius={theme.radius.md} dark={dark} />
               ))}
             </View>
-          ) : recent.length === 0 ? (
-            <View style={{ paddingHorizontal: 20 }}>
+          ) : items.length === 0 ? (
+            <View>
               <EmptyState
                 dark={dark}
                 icon="📦"
@@ -383,12 +419,37 @@ export default function HomeScreen() {
               </View>
             </View>
           ) : (
-            <View style={styles.grid}>
-              {recent.map((it) => (
-                <View key={it.id} style={styles.gridItem}>
-                  <ItemCard item={it} dark={dark} onPress={() => router.push(`/item/${it.id}`)} />
-                </View>
+            <View style={{ gap: 9 }}>
+              {items.map((it) => (
+                <ItemRow
+                  key={it.id}
+                  item={it}
+                  dark={dark}
+                  onPress={() => router.push(`/item/${it.id}`)}
+                  onChanged={(next) =>
+                    setItems((prev) => prev.map((x) => (x.id === next.id ? next : x)))
+                  }
+                  onDeleted={(id) => setItems((prev) => prev.filter((x) => x.id !== id))}
+                />
               ))}
+
+              {/* 继续往下翻 */}
+              {cursor ? (
+                <Pressable
+                  onPress={loadMore}
+                  disabled={loadingMore}
+                  style={({ pressed }) => [
+                    styles.moreBtn,
+                    { borderColor: p.border, opacity: pressed ? 0.6 : 1 },
+                  ]}
+                >
+                  {loadingMore ? (
+                    <ActivityIndicator size="small" color={p.primary} />
+                  ) : (
+                    <Text style={{ fontSize: 13, color: p.textMuted }}>看更早的记录</Text>
+                  )}
+                </Pressable>
+              ) : null}
             </View>
           )}
         </View>
@@ -440,6 +501,8 @@ export default function HomeScreen() {
           </Pressable>
         </View>
       </View>
+
+      <TabBar active="home" dark={dark} />
     </SafeAreaView>
   );
 }
@@ -496,21 +559,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  grid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    marginHorizontal: -4.5,
-  },
-  gridItem: {
-    width: '33.333%',
-    paddingHorizontal: 4.5,
-    marginBottom: 9,
+  moreBtn: {
+    height: 46,
+    borderRadius: theme.radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderStyle: 'dashed',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 2,
   },
   fabWrap: {
     position: 'absolute',
     left: 0,
     right: 0,
-    bottom: 26,
+    bottom: 78,
     alignItems: 'center',
   },
   fabGroup: {

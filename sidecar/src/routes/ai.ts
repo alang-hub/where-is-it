@@ -1,9 +1,17 @@
 import { Hono } from 'hono';
 import type { AppEnv } from '../lib/middleware.ts';
 import { authMiddleware, ownerOnly } from '../lib/middleware.ts';
-import { loadAiConfig, recognize, translateQuery, composeAnswer, checkDailyQuota, logAiCall } from '../lib/ai.ts';
-import { search, fallbackSuggestions } from '../lib/search.ts';
-import { getPlaceChain } from '../lib/places.ts';
+import {
+  loadAiConfig,
+  recognize,
+  translateQuery,
+  composeAnswer,
+  chatAnswer,
+  checkDailyQuota,
+  logAiCall,
+  type ChatTurn,
+} from '../lib/ai.ts';
+import { search, fallbackSuggestions, type Hit } from '../lib/search.ts';
 import { sha256 } from '../lib/auth.ts';
 import { now } from '../lib/id.ts';
 
@@ -171,6 +179,107 @@ routes.post('/ai/ask', async (c) => {
   }
 
   return c.json(payload);
+});
+
+/**
+ * 多轮对话：/api/ai/chat
+ *
+ * 和 /ai/ask 的区别（两个都保留，不是重复）：
+ *  - /ai/ask 是「一次问答」，无状态，答案可缓存（同一个问题反复问不再花钱）
+ *  - /ai/chat 是「聊天」，带历史，所以「那个呢」「还有别的吗」能接住
+ *
+ * 事实仍然来自检索，模型只负责措辞。检索为空时也必须给出明确的无结果提示，
+ * 不能让模型自由发挥——它一自由发挥就会编出一个不存在的位置。
+ */
+routes.post('/ai/chat', async (c) => {
+  const db = c.get('db');
+  const cfg = loadAiConfig();
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    q?: string;
+    history?: { role?: string; content?: string }[];
+  };
+
+  const question = body.q?.trim();
+  if (!question) return c.json({ error: '请说你想找什么' }, 400);
+  if (question.length > 500) return c.json({ error: '这句话太长了' }, 400);
+
+  // 历史只收合法角色和短内容：客户端传来的东西不能直接信
+  const history: ChatTurn[] = (Array.isArray(body.history) ? body.history : [])
+    .filter((t) => (t?.role === 'user' || t?.role === 'assistant') && typeof t.content === 'string')
+    .map((t) => ({ role: t.role as 'user' | 'assistant', content: t.content.slice(0, 1000) }))
+    .slice(-12);
+
+  const quota = checkDailyQuota(db, cfg.dailyLimit);
+
+  // ── 理解问题 ──
+  // 追问时（"那个呢"）单独看这句话是没有主语的，
+  // 把上一轮用户的原话拼进去，检索才有东西可查。
+  const lastUserTurn = [...history].reverse().find((t) => t.role === 'user')?.content ?? '';
+  const looksLikeFollowUp = question.length <= 12 && history.length > 0;
+  const retrievalQuestion =
+    looksLikeFollowUp && lastUserTurn ? `${lastUserTurn} ${question}` : question;
+
+  const translated = quota.allowed
+    ? await translateQuery(cfg, retrievalQuestion)
+    : { available: false as const, reason: '今日额度已用完' };
+
+  if (quota.allowed && cfg.apiKey) logAiCall(db, 'chat_translate', now());
+
+  const searchQuery = translated.available ? (translated.query?.semantic ?? question) : retrievalQuestion;
+  const keywords = translated.available ? (translated.query?.keywords ?? []) : [];
+
+  // ── 三路检索 ──
+  let hits: Hit[] = search(db, {
+    q: searchQuery,
+    category: translated.available ? (translated.query?.filters.category ?? null) : null,
+    limit: 12,
+  });
+
+  for (const kw of keywords.slice(0, 2)) {
+    if (hits.length >= 5) break;
+    const extra = search(db, { q: kw, limit: 12 });
+    const have = new Set(hits.map((h) => h.id));
+    for (const h of extra) {
+      if (!have.has(h.id)) {
+        hits.push(h);
+        have.add(h.id);
+      }
+    }
+  }
+
+  // ── 组织回答 ──
+  const composed = await chatAnswer(
+    cfg,
+    question,
+    history,
+    hits.slice(0, 6).map((h) => ({
+      name: h.name,
+      path: h.path,
+      category: h.category,
+      note: h.note,
+      is_lent: h.is_lent,
+      lent_to: h.lent_to,
+      creator_name: h.creator_name,
+    })),
+  );
+
+  if (cfg.apiKey && quota.allowed) logAiCall(db, 'chat_answer', now());
+
+  // 没命中时给几张图让人眼认，比干巴巴一句「没找到」有用
+  const suggestions = hits.length === 0 ? fallbackSuggestions(db, 3) : [];
+
+  // 注意：这里不写 ask_cache。
+  // 对话是有上下文的，同一个问题在不同历史下答案不同，
+  // 缓存下来会让第二轮追问拿到第一轮的死答案。
+  return c.json({
+    answer: composed.answer,
+    items: hits.slice(0, 8),
+    suggestions,
+    degraded: composed.degraded || !translated.available,
+    reason: composed.reason ?? null,
+    matched: hits.length,
+  });
 });
 
 /** AI 准确率统计：哪些分类模型总认错 */

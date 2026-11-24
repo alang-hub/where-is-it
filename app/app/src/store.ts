@@ -114,6 +114,8 @@ interface DraftState {
   setPlace: (id: string | null) => void;
   renameDraft: (idx: number, name: string) => void;
   recategorizeDraft: (idx: number, category: string) => void;
+  /** 改详细说明：颜色、型号、放在哪一格 */
+  annotateDraft: (idx: number, note: string) => void;
   removeDraft: (idx: number) => void;
   addManualDraft: () => void;
   skipAi: () => void;
@@ -154,6 +156,9 @@ export const useDraft = create<DraftState>((set, get) => ({
           .map((it) => ({
             name: it.name,
             category: it.category,
+            // AI 不认识「放在哪一格」，说明一律留空由人来写。
+            // 这里要是让模型猜，填出来的东西会比空着更误导。
+            note: '',
             confidence: it.confidence,
             source: 'ai' as const,
             aiRaw: { name: it.name, category: it.category },
@@ -196,12 +201,19 @@ export const useDraft = create<DraftState>((set, get) => ({
       return { drafts };
     }),
 
+  annotateDraft: (idx, note) =>
+    set((s) => {
+      const drafts = [...s.drafts];
+      if (drafts[idx]) drafts[idx] = { ...drafts[idx]!, note };
+      return { drafts };
+    }),
+
   removeDraft: (idx) =>
     set((s) => ({ drafts: s.drafts.filter((_, i) => i !== idx) })),
 
   addManualDraft: () =>
     set((s) => ({
-      drafts: [...s.drafts, { name: '', category: '其他', confidence: 1, source: 'manual' }],
+      drafts: [...s.drafts, { name: '', category: '其他', note: '', confidence: 1, source: 'manual' }],
     })),
 
   /** 用户不想等 AI：立刻清空识别态，进空表单 */
@@ -218,11 +230,22 @@ export const useDraft = create<DraftState>((set, get) => ({
     const payload = valid.map((d) => {
       const isEdited =
         d.source === 'ai' && d.aiRaw && (d.aiRaw.name !== d.name.trim() || d.aiRaw.category !== d.category);
+      const note = d.note.trim();
       return {
         name: d.name.trim(),
         category: d.category,
-        name_source: isEdited ? 'ai_edited' : d.source === 'ai' ? 'ai' : 'manual',
-        category_source: isEdited ? 'ai_edited' : d.source === 'ai' ? 'ai' : 'manual',
+        // 详细说明必须一起提交。
+        // 之前这里漏了 note，「东西叫什么」录进去了、
+        // 「长什么样放哪个格子」却丢了，等于最有用的一句没存下来。
+        note: note ? note : null,
+        name_source: (isEdited ? 'ai_edited' : d.source === 'ai' ? 'ai' : 'manual') as
+          | 'ai'
+          | 'manual'
+          | 'ai_edited',
+        category_source: (isEdited ? 'ai_edited' : d.source === 'ai' ? 'ai' : 'manual') as
+          | 'ai'
+          | 'manual'
+          | 'ai_edited',
         ai_confidence: d.source === 'ai' ? d.confidence : undefined,
         ai_raw: d.aiRaw ? JSON.stringify(d.aiRaw) : undefined,
       };
@@ -244,12 +267,14 @@ export const useDraft = create<DraftState>((set, get) => ({
       //   - category_source 丢了 → AI 给的分类被当成人填的
       //   - ai_confidence 丢了   → AI 准确率统计失真
       //   - ai_raw 丢了          → 之后没法判断「AI 识别后又改过」
+      //   - note 丢了            → 详细说明整条丢掉
       // 照片本来就传不了（队列是 JSON），这一点在 UI 上另有提示。
       const { enqueueOp } = await import('./offline');
       for (const p of payload) {
         await enqueueOp('create_item', {
           name: p.name,
           category: p.category,
+          note: p.note,
           place_id: placeId,
           name_source: p.name_source,
           category_source: p.category_source,

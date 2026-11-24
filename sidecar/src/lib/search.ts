@@ -74,28 +74,75 @@ function structuredSearch(
   return rows.map((r, i) => ({ item_id: r.item_id, rank: i + 1 }));
 }
 
+/**
+ * 中文虚词表
+ *
+ * 中文 FTS 是逐字切分的，「充电头在哪」会切成 充/电/头/在/哪。
+ * 如果不过滤，OR 兜底查询会让「在」「的」命中几乎所有记录——
+ * 问「我的钻石项链在哪」，只要库里有任何一条 note 带「在」字，
+ * 就会被当成命中，然后回答「钻石项链在抽屉A」。
+ *
+ * 这比「没找到」严重得多：它给出一个确定但错误的位置。
+ * 所以虚词在进检索之前就要剔掉。
+ */
+const STOPWORDS = new Set([
+  '的', '了', '在', '是', '我', '你', '他', '她', '它', '们',
+  '有', '吗', '呢', '吧', '啊', '和', '与', '就', '都', '也',
+  '很', '这', '那', '个', '哪', '里', '一', '下', '上', '着',
+  '把', '被', '给', '让', '要', '会', '能', '不', '没', '过',
+  '吗', '嘛', '呀', '哦', '嗯', '哈', '去', '来', '到',
+]);
+
+/** 去掉虚词后的有效词 */
+function meaningfulTerms(q: string): string[] {
+  return tokenizeForFts(q)
+    .split(/\s+/)
+    .filter(Boolean)
+    .filter((t) => !STOPWORDS.has(t));
+}
+
 /** 第 ② 路：FTS5 关键词 */
 function keywordSearch(db: DB, q: string, limit: number): RawHit[] {
-  const tok = tokenizeForFts(q);
-  const terms = tok.split(/\s+/).filter(Boolean);
+  const terms = meaningfulTerms(q);
+  // 全是虚词（「我的在哪」）时这一路不贡献，交给模糊匹配
   if (terms.length === 0) return [];
 
-  // 先试 AND（全部词都要命中），不行再退到 OR
+  // 先试 AND（全部词都要命中），不够再退到 OR
   const tryQuery = (joiner: string) =>
     terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(` ${joiner} `);
+
+  // OR 兜底时必须命中足够多的词，否则等于「搜到任意一个字就算命中」。
+  // terms 越长要求越高，但至少 2 个——单个字命中没有说服力。
+  const minCover = terms.length >= 2 ? Math.min(2, terms.length) : 1;
 
   for (const joiner of ['AND', 'OR']) {
     try {
       const rows = db
         .prepare(
-          `SELECT f.item_id, bm25(items_fts) AS score
+          `SELECT f.item_id, bm25(items_fts) AS score,
+                  i.name, i.note
            FROM items_fts f
            JOIN items i ON i.id = f.item_id AND i.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM item_current ic2 WHERE ic2.item_id = i.id AND ic2.last_type = 'discard')
            WHERE items_fts MATCH ?
            ORDER BY score ASC LIMIT ?`,
         )
-        .all(tryQuery(joiner), limit) as { item_id: string }[];
-      if (rows.length > 0) return rows.map((r, i) => ({ item_id: r.item_id, rank: i + 1 }));
+        .all(tryQuery(joiner), limit) as { item_id: string; name: string; note: string | null }[];
+
+      if (rows.length === 0) continue;
+
+      // OR 模式下逐条核对命中词数，把「只沾了一个字」的噪声挡掉
+      const kept =
+        joiner === 'AND'
+          ? rows
+          : rows.filter((r) => {
+              const hay = `${r.name}${r.note ?? ''}`;
+              const hit = terms.filter((t) => hay.includes(t)).length;
+              return hit >= minCover;
+            });
+
+      if (kept.length > 0) {
+        return kept.map((r, i) => ({ item_id: r.item_id, rank: i + 1 }));
+      }
     } catch {
       /* FTS 语法错误时继续尝试下一种 */
     }
@@ -105,7 +152,10 @@ function keywordSearch(db: DB, q: string, limit: number): RawHit[] {
 
 /** 第 ③ 路：字符级相似度（代替向量，避免引入 embedding 依赖与花费） */
 function fuzzySearch(db: DB, q: string, limit: number): RawHit[] {
-  const needle = q.trim();
+  // 只用有效词做模糊匹配：虚词参与的话，
+  // 「钻石项链在哪」会因为「在」字命中文档库里几乎所有东西
+  const terms = meaningfulTerms(q);
+  const needle = terms.join('');
   if (needle.length < 1) return [];
 
   // 太短就跳过——单字会把整个库捞出来
@@ -158,11 +208,17 @@ function rrf(rankings: { hits: RawHit[]; weight: number; label: string }[], k = 
 function loadItem(db: DB, id: string, cache?: Map<string, ReturnType<typeof getPlaceChain>>): ItemWithLocation | null {
   const row = db
     .prepare(
-      `SELECT i.*, ic.place_id, ic.last_type, ic.last_at
+      `SELECT i.*, ic.place_id, ic.last_type, ic.last_at, u.name AS creator_name
        FROM items i LEFT JOIN item_current ic ON ic.item_id = i.id
+       LEFT JOIN users u ON u.id = i.created_by
        WHERE i.id = ? AND i.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM item_current ic2 WHERE ic2.item_id = i.id AND ic2.last_type = 'discard')`,
     )
-    .get(id) as (Record<string, unknown> & { place_id: string | null; last_type: string | null; last_at: number | null }) | undefined;
+    .get(id) as (Record<string, unknown> & {
+    place_id: string | null;
+    last_type: string | null;
+    last_at: number | null;
+    creator_name: string | null;
+  }) | undefined;
   if (!row) return null;
 
   let chain: ReturnType<typeof getPlaceChain> = [];
@@ -189,6 +245,7 @@ function loadItem(db: DB, id: string, cache?: Map<string, ReturnType<typeof getP
     place_chain: chain.map((p) => ({ id: p.id, name: p.name })),
     is_lent: !!openLend,
     lent_to: openLend?.to_person ?? null,
+    creator_name: row.creator_name || '家人',
   };
 }
 
@@ -241,12 +298,18 @@ export function search(db: DB, opts: SearchOptions): Hit[] {
 export function fallbackSuggestions(db: DB, limit = 3): ItemWithLocation[] {
   const rows = db
     .prepare(
-      `SELECT i.*, ic.place_id, ic.last_type, ic.last_at
+      `SELECT i.*, ic.place_id, ic.last_type, ic.last_at, u.name AS creator_name
        FROM items i LEFT JOIN item_current ic ON ic.item_id = i.id
+       LEFT JOIN users u ON u.id = i.created_by
        WHERE i.deleted_at IS NULL AND i.photo IS NOT NULL AND NOT EXISTS (SELECT 1 FROM item_current ic2 WHERE ic2.item_id = i.id AND ic2.last_type = 'discard')
        ORDER BY i.created_at DESC LIMIT ?`,
     )
-    .all(limit) as (Record<string, unknown> & { place_id: string | null; last_type: string | null; last_at: number | null })[];
+    .all(limit) as (Record<string, unknown> & {
+    place_id: string | null;
+    last_type: string | null;
+    last_at: number | null;
+    creator_name: string | null;
+  })[];
   return rows.map((r) => {
     const chain = r.place_id ? getPlaceChain(db, r.place_id) : [];
     return {
@@ -258,6 +321,7 @@ export function fallbackSuggestions(db: DB, limit = 3): ItemWithLocation[] {
       place_chain: chain.map((p) => ({ id: p.id, name: p.name })),
       is_lent: false,
       lent_to: null,
+      creator_name: r.creator_name || '家人',
     };
   });
 }
