@@ -1,0 +1,26 @@
+// 保守一点：build context 只需要源码和依赖清单。
+// sidecar/node_modules 有 12MB，带进来会让每次构建都慢一截。
+node_modules
+npm-debug.log*
+
+# 运行时数据与日志
+data
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# 测试产物
+test/data
+.test-*
+
+# 编辑器与系统文件
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# 文档（镜像里用不到）
+*.md

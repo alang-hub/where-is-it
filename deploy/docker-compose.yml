@@ -32,10 +32,13 @@ services:
       - whereisit
 
   # ── 应用服务 ──────────────────────────────────
+  #
+  # 镜像来自 GHCR，不在 NAS 上编译：
+  #   - NAS 通常没有 Node，也没有这份源码
+  #   - 编译要跑 npm ci，在 ARM 的 NAS 上要好几分钟
+  # 需要本地改代码重新构建时，用 docker-compose.build.yml 覆盖。
   sidecar:
-    build:
-      context: ../sidecar
-      dockerfile: Dockerfile
+    image: ghcr.io/alang-hub/where-is-it:latest
     container_name: whereisit-api
     restart: unless-stopped
     # 不映射端口：只能通过 caddy 访问
@@ -60,7 +63,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 20s
     networks:
       - whereisit
 

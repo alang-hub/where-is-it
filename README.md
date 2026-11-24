@@ -79,14 +79,23 @@
 
 ### 1. 部署服务端（NAS）
 
+完整步骤见 **[deploy/README.md](deploy/README.md)**。最简版本：
+
 ```bash
-cd deploy
+# NAS 上，把 docker-compose.yml 和 Caddyfile 放进同一目录
+cd /vol1/1000/docker/whereis-it
+
 cp .env.example .env
-# 编辑 .env：填 DOMAIN、ADMIN_EMAIL、CF_API_TOKEN、AI_API_KEY
+# 编辑 .env：填 DOMAIN、ADMIN_EMAIL、CF_API_TOKEN、BOOTSTRAP_PIN
+#            AI_API_KEY 可以先留空，功能全在
+
+docker compose pull   # 镜像来自 GHCR，不在 NAS 上编译
 docker compose up -d
 ```
 
-首次启动会自动创建管理员账号（默认 `管理员` / `1234`，由 `.env` 的 `BOOTSTRAP_*` 控制），**登录后请立刻改掉**。
+镜像 `ghcr.io/alang-hub/where-is-it` 由 GitHub Actions 构建，同时出 `amd64` 和 `arm64`。
+
+首次启动会自动创建管理员账号（默认 `管理员` / `1234`，由 `.env` 的 `BOOTSTRAP_*` 控制），**这个密码一定要改**。
 
 验证：
 ```bash
@@ -94,7 +103,9 @@ curl https://你的域名/api/health
 # {"ok":true,"service":"where-is-it",...}
 ```
 
-更完整的体检用浏览器打开 `https://你的域名` → **服务状态** 页签，那里能看到磁盘水位、AI 配置、照片目录可写性、各表行数。
+更完整的体检用浏览器打开 `https://你的域名` → **服务状态** 页签，那里能看到磁盘水位、AI 配置、**数据目录可写性**、各表行数。
+
+> 证书没签下来时，还有个内网入口 `http://NAS的IP:8080`，不用证书也能用。
 
 ### 2. 打包 iOS App
 

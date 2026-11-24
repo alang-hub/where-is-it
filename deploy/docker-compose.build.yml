@@ -1,0 +1,11 @@
+# 本地改代码后重新构建镜像时用这个覆盖文件：
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+#
+# 平时部署不需要它（docker-compose.yml 默认拉 GHCR 上的现成镜像）。
+services:
+  sidecar:
+    image: whereisit-local:dev
+    build:
+      context: ../sidecar
+      dockerfile: Dockerfile
