@@ -1,0 +1,69 @@
+services:
+  # ── 反向代理与自动 HTTPS ──────────────────────
+  # 唯一对外暴露的服务。用 DNS-01 验证，不需要开放 80 端口。
+  #
+  # ⚠️ 官方 caddy:2 镜像不含 DNS 插件，Caddyfile 里的 dns cloudflare 会启动失败。
+  # 三种选择：
+  #   A) 用社区预编译镜像（下面这行，最省事）
+  #   B) 自己 build：https://github.com/caddy-dns/cloudflare + xcaddy
+  #   C) 域名不在 Cloudflare → 换成对应服务商的镜像，并改 Caddyfile 的 dns 行
+  caddy:
+    image: serfriz/caddy-duckdns-cloudflare:latest
+    container_name: whereisit-caddy
+    restart: unless-stopped
+    ports:
+      - "443:443"
+      - "443:443/udp"
+      # 内网明文入口 http://NAS的IP:8080
+      # 用途：域名证书没签下来时的救命通道，家里只查东西够用。
+      # 不想开就删掉这一行。开着的话注意：明文传输，别映射到公网。
+      - "8080:8080"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy:/data
+      - ./data/caddy-config:/config
+    environment:
+      - DOMAIN=${DOMAIN}
+      - ADMIN_EMAIL=${ADMIN_EMAIL}
+      - CF_API_TOKEN=${CF_API_TOKEN}
+    depends_on:
+      - sidecar
+    networks:
+      - whereisit
+
+  # ── 应用服务 ──────────────────────────────────
+  sidecar:
+    build:
+      context: ../sidecar
+      dockerfile: Dockerfile
+    container_name: whereisit-api
+    restart: unless-stopped
+    # 不映射端口：只能通过 caddy 访问
+    expose:
+      - "3000"
+    volumes:
+      - ./data/app:/data
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - DATA_DIR=/data
+      - AI_API_KEY=${AI_API_KEY}
+      - AI_BASE_URL=${AI_BASE_URL}
+      - AI_VISION_MODEL=${AI_VISION_MODEL}
+      - AI_CHAT_MODEL=${AI_CHAT_MODEL}
+      - AI_EMBED_MODEL=${AI_EMBED_MODEL}
+      - DAILY_AI_LIMIT=${DAILY_AI_LIMIT:-300}
+      - AI_TIMEOUT_MS=${AI_TIMEOUT_MS:-25000}
+      - BOOTSTRAP_NAME=${BOOTSTRAP_NAME:-管理员}
+      - BOOTSTRAP_PIN=${BOOTSTRAP_PIN:-1234}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - whereisit
+
+networks:
+  whereisit:
+    driver: bridge

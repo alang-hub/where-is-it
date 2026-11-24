@@ -1,0 +1,386 @@
+/**
+ * AI Provider 抽象层
+ *
+ * 只做两件事：图片 → 结构化候选；问题 → 结构化查询。
+ * 不做决策、不写库。任何失败都返回 available:false，由调用方降级。
+ */
+import { CATEGORIES } from './items.ts';
+
+export interface AiConfig {
+  apiKey: string;
+  baseUrl: string;      // OpenAI 兼容端点
+  visionModel: string;
+  chatModel: string;
+  embedModel: string;
+  dailyLimit: number;
+  timeoutMs: number;
+}
+
+export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig {
+  return {
+    apiKey: env.AI_API_KEY ?? '',
+    baseUrl: (env.AI_BASE_URL ?? 'https://dashscope.aliyuncs.com/compatible-mode/v1').replace(/\/+$/, ''),
+    visionModel: env.AI_VISION_MODEL ?? 'qwen-vl-plus',
+    chatModel: env.AI_CHAT_MODEL ?? 'qwen-plus',
+    embedModel: env.AI_EMBED_MODEL ?? 'text-embedding-v3',
+    dailyLimit: Number(env.DAILY_AI_LIMIT ?? 300),
+    timeoutMs: Number(env.AI_TIMEOUT_MS ?? 25_000),
+  };
+}
+
+export interface RecognizedItem {
+  name: string;
+  category: string;
+  confidence: number;
+}
+
+export interface RecognizeResult {
+  available: boolean;
+  items: RecognizedItem[];
+  reason?: string;
+  model?: string;
+  cached?: boolean;
+}
+
+export interface AskQuery {
+  intent: 'locate' | 'list' | 'count';
+  filters: {
+    category?: string | null;
+    place_id?: string | null;
+  };
+  semantic?: string;
+  keywords?: string[];
+}
+
+export interface AskResult {
+  available: boolean;
+  query?: AskQuery;
+  answer?: string;
+  reason?: string;
+}
+
+/**
+ * AI 并发闸门
+ *
+ * 单用户很容易连点几次「拍照识别」，或者一家人同时用。
+ * 每个请求都打一次云端 API，既慢又费钱，还可能触发服务商的 QPS 限制。
+ * 这里限制同时进行的调用数，超出的排队等待。
+ *
+ * 用简单的计数信号量，不引第三方库。
+ */
+const MAX_CONCURRENT_AI = 4;
+let activeCalls = 0;
+const waiters: (() => void)[] = [];
+
+async function acquireSlot(): Promise<void> {
+  if (activeCalls < MAX_CONCURRENT_AI) {
+    activeCalls++;
+    return;
+  }
+  await new Promise<void>((resolve) => waiters.push(resolve));
+  activeCalls++;
+}
+
+function releaseSlot(): void {
+  activeCalls--;
+  const next = waiters.shift();
+  if (next) next();
+}
+
+/** 获取当前 AI 负载，用于诊断 */
+export function aiLoad(): { active: number; queued: number; max: number } {
+  return { active: activeCalls, queued: waiters.length, max: MAX_CONCURRENT_AI };
+}
+
+/** 带超时的 fetch，避免 AI 慢的时候整个请求挂死 */
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 从可能带 ```json 包裹的文本里提取 JSON */
+export function extractJson(text: string): unknown | null {
+  const trimmed = text.trim();
+  const candidates: string[] = [trimmed];
+
+  const fence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fence?.[1]) candidates.push(fence[1].trim());
+
+  const firstBracket = Math.min(
+    ...[trimmed.indexOf('['), trimmed.indexOf('{')].filter((i) => i >= 0).concat([Infinity]),
+  );
+  if (Number.isFinite(firstBracket)) {
+    const lastBracket = Math.max(trimmed.lastIndexOf(']'), trimmed.lastIndexOf('}'));
+    if (lastBracket > firstBracket) candidates.push(trimmed.slice(firstBracket, lastBracket + 1));
+  }
+
+  for (const c of candidates) {
+    try {
+      return JSON.parse(c);
+    } catch {
+      /* 试下一个候选 */
+    }
+  }
+  return null;
+}
+
+const RECOGNIZE_PROMPT = (fewShot: string) => `你是家居收纳助手。看这张照片，识别里面可以被单独存放、单独取用的物品。
+
+要求：
+1. 只输出 JSON 数组，不要任何解释文字、不要 markdown 代码块。
+2. 每项格式：{"name":"物品名","category":"分类","confidence":0.0}
+3. 分类只能从这个列表里选：${CATEGORIES.join('、')}
+4. name 要具体且可辨识，带关键特征（颜色、品牌、容量、型号）。例如「白色65W充电头」而不是「充电器」。
+5. confidence 是 0 到 1 的小数，表示你有多确定。看不清就给低分。
+6. 最多列 12 件。如果画面里没有可收纳的独立物品，输出 []。
+7. 不要识别背景家具、房间结构、墙面。
+${fewShot}
+
+只输出 JSON 数组。`;
+
+const ASK_PROMPT = `你是家居物品检索助手。把用户的口语问题翻译成结构化查询。
+
+只输出 JSON 对象，不要解释文字，不要 markdown 代码块。格式：
+{
+  "intent": "locate" | "list" | "count",
+  "filters": { "category": "分类名或 null", "place_id": null },
+  "semantic": "用于语义检索的描述性词组",
+  "keywords": ["用于关键词精确匹配的词"]
+}
+
+规则：
+- "X 在哪" / "找 X" → intent 用 "locate"
+- "某位置里有什么" / "列出 X" → intent 用 "list"
+- "有几个 X" / "多少 X" → intent 用 "count"
+- filters.category 只能从这些里选，不确定就给 null：${CATEGORIES.join('、')}
+- semantic 写用户想找的东西的描述，保留颜色、材质、用途等修饰
+- keywords 放最核心的 1-3 个名词，用于全文匹配
+- filters.place_id 一律给 null（位置过滤由系统另行处理）
+
+只输出 JSON。`;
+
+/** 调用 OpenAI 兼容的 chat completions 端点 */
+async function chat(
+  cfg: AiConfig,
+  model: string,
+  messages: unknown[],
+  maxTokens = 1024,
+): Promise<string> {
+  // 并发闸门：超出上限时排队，避免瞬间打爆 key
+  await acquireSlot();
+  try {
+    const res = await fetchWithTimeout(
+      `${cfg.baseUrl}/chat/completions`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${cfg.apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature: 0.1,
+          max_tokens: maxTokens,
+        }),
+      },
+      cfg.timeoutMs,
+    );
+
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`AI 接口返回 ${res.status}: ${body.slice(0, 200)}`);
+    }
+    const json = (await res.json()) as {
+      choices?: { message?: { content?: string } }[];
+    };
+    return json.choices?.[0]?.message?.content ?? '';
+  } finally {
+    releaseSlot();
+  }
+}
+
+/** 归一化分类：模型偶尔会自由发挥，兜到「其他」 */
+function normalizeCategory(raw: unknown): string {
+  if (typeof raw !== 'string') return '其他';
+  const t = raw.trim();
+  if ((CATEGORIES as readonly string[]).includes(t)) return t;
+  const hit = CATEGORIES.find((c) => t.includes(c) || c.includes(t));
+  return hit ?? '其他';
+}
+
+/**
+ * 识别图片中的物品。
+ * 无论发生什么，都不抛错——失败一律 available:false，让客户端走手动路径。
+ */
+export async function recognize(
+  cfg: AiConfig,
+  imageBase64: string,
+  mimeType: string,
+  fewShotExamples: { ai_name: string | null; final_name: string | null; ai_category: string | null; final_category: string | null }[] = [],
+): Promise<RecognizeResult> {
+  if (!cfg.apiKey) {
+    return { available: false, items: [], reason: '未配置 AI 密钥' };
+  }
+
+  const fewShot = fewShotExamples.length
+    ? `\n过往这个家里，用户这样纠正过你的识别，请参考他们的命名习惯：\n${fewShotExamples
+        .slice(0, 12)
+        .map((e) => `- "${e.ai_name ?? '?'}" → 应为 "${e.final_name ?? '?'}"；分类 "${e.ai_category ?? '?'}" → "${e.final_category ?? '?'}"`)
+        .join('\n')}\n`
+    : '';
+
+  try {
+    const content = await chat(
+      cfg,
+      cfg.visionModel,
+      [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: RECOGNIZE_PROMPT(fewShot) },
+            { type: 'image_url', image_url: { url: `data:${mimeType};base64,${imageBase64}` } },
+          ],
+        },
+      ],
+      1200,
+    );
+
+    const parsed = extractJson(content);
+    if (!Array.isArray(parsed)) {
+      return { available: false, items: [], reason: 'AI 返回格式无法解析', model: cfg.visionModel };
+    }
+
+    const items: RecognizedItem[] = [];
+    for (const raw of parsed.slice(0, 12)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const o = raw as Record<string, unknown>;
+      const name = typeof o.name === 'string' ? o.name.trim() : '';
+      if (!name) continue;
+      const conf = typeof o.confidence === 'number' && Number.isFinite(o.confidence)
+        ? Math.min(1, Math.max(0, o.confidence))
+        : 0.5;
+      items.push({ name, category: normalizeCategory(o.category), confidence: conf });
+    }
+
+    // 识别成功但一件都没认出来，也是一种“可用但无结果”
+    return { available: true, items, model: cfg.visionModel };
+  } catch (e) {
+    return {
+      available: false,
+      items: [],
+      reason: e instanceof Error ? e.message : 'AI 调用失败',
+      model: cfg.visionModel,
+    };
+  }
+}
+
+/** 把自然语言问题翻译成结构化查询 */
+export async function translateQuery(cfg: AiConfig, question: string): Promise<AskResult> {
+  if (!cfg.apiKey) {
+    return { available: false, reason: '未配置 AI 密钥' };
+  }
+  try {
+    const content = await chat(
+      cfg,
+      cfg.chatModel,
+      [
+        { role: 'system', content: ASK_PROMPT },
+        { role: 'user', content: question },
+      ],
+      500,
+    );
+    const parsed = extractJson(content);
+    if (!parsed || typeof parsed !== 'object') {
+      return { available: false, reason: 'AI 返回格式无法解析' };
+    }
+    const o = parsed as Record<string, unknown>;
+    const filt = (o.filters ?? {}) as Record<string, unknown>;
+    const intent =
+      o.intent === 'list' || o.intent === 'count' || o.intent === 'locate' ? o.intent : 'locate';
+
+    return {
+      available: true,
+      query: {
+        intent,
+        filters: {
+          category: typeof filt.category === 'string' ? normalizeCategory(filt.category) : null,
+          place_id: typeof filt.place_id === 'string' ? filt.place_id : null,
+        },
+        semantic: typeof o.semantic === 'string' ? o.semantic : question,
+        keywords: Array.isArray(o.keywords)
+          ? o.keywords.filter((k): k is string => typeof k === 'string').slice(0, 5)
+          : [],
+      },
+    };
+  } catch (e) {
+    return { available: false, reason: e instanceof Error ? e.message : 'AI 调用失败' };
+  }
+}
+
+/** 把检索结果组织成一句人话 */
+export async function composeAnswer(
+  cfg: AiConfig,
+  question: string,
+  hits: { name: string; path: string; is_lent: boolean; lent_to: string | null }[],
+): Promise<string> {
+  if (hits.length === 0) return '';
+
+  /** 无 AI 时的确定性回答，必须带完整路径 */
+  const localAnswer = (): string => {
+    const top = hits[0]!;
+    const where = top.path || '还不知道在哪';
+    const extra = hits.length > 1 ? `另外 ${hits.length - 1} 件也相关。` : '';
+    if (top.is_lent && top.lent_to) {
+      return `${top.name}借给${top.lent_to}了，原本放在${where}。${extra}`;
+    }
+    return `${top.name}在${where}。${extra}`;
+  };
+
+  if (!cfg.apiKey) return localAnswer();
+
+  try {
+    const content = await chat(
+      cfg,
+      cfg.chatModel,
+      [
+        {
+          role: 'system',
+          content:
+            '你是家居物品助手。根据检索结果，用一句自然的中文回答用户。要求：口语化、简短（30 字内）、必须说出完整位置路径。不要编造结果里没有的信息。如果结果里有多件，就说最匹配的那件。',
+        },
+        {
+          role: 'user',
+          content: `问题：${question}\n\n检索结果：\n${hits
+            .map((h, i) => `${i + 1}. ${h.name} — ${h.path}${h.is_lent ? `（已借给${h.lent_to}）` : ''}`)
+            .join('\n')}`,
+        },
+      ],
+      200,
+    );
+    return content.trim() || localAnswer();
+  } catch {
+    return localAnswer();
+  }
+}
+
+/** 每日调用配额检查：统计当天真实发生的 AI 请求数 */
+export function checkDailyQuota(db: import('../db/index.ts').DB, limit: number): { allowed: boolean; used: number } {
+  const dayStart = new Date();
+  dayStart.setHours(0, 0, 0, 0);
+  const row = db
+    .prepare(`SELECT COUNT(*) AS c FROM ai_calls WHERE at >= ?`)
+    .get(dayStart.getTime()) as { c: number };
+  const used = row.c ?? 0;
+  return { allowed: used < limit, used };
+}
+
+/** 记一次真实 AI 调用（用于配额与成本估算） */
+export function logAiCall(db: import('../db/index.ts').DB, kind: string, at: number): void {
+  db.prepare('INSERT INTO ai_calls (kind, at) VALUES (?, ?)').run(kind, at);
+}

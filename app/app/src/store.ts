@@ -1,0 +1,244 @@
+import { create } from 'zustand';
+import { api, getToken, clearToken, type Item, type PlaceNode } from './api';
+
+interface AuthState {
+  token: string | null;
+  user: { id: number; name: string; role: string } | null;
+  ready: boolean;
+  aiEnabled: boolean;          // 用户可在设置里全局关掉 AI
+  init: () => Promise<void>;
+  login: (name: string, pin: string) => Promise<void>;
+  logout: () => Promise<void>;
+  setAiEnabled: (v: boolean) => void;
+}
+
+export const useAuth = create<AuthState>((set) => ({
+  token: null,
+  user: null,
+  ready: false,
+  aiEnabled: true,
+
+  init: async () => {
+    const token = await getToken();
+    if (!token) {
+      set({ token: null, user: null, ready: true });
+      return;
+    }
+    try {
+      const r = await api.me();
+      set({ token, user: r.user, ready: true });
+    } catch {
+      // token 失效或连不上：清掉，让用户重新登录
+      await clearToken();
+      set({ token: null, user: null, ready: true });
+    }
+  },
+
+  login: async (name, pin) => {
+    const r = await api.login(name, pin);
+    const { setToken } = await import('./api');
+    await setToken(r.token);
+    set({ token: r.token, user: r.user });
+  },
+
+  logout: async () => {
+    await api.logout().catch(() => {});
+    await clearToken();
+    set({ token: null, user: null });
+  },
+
+  setAiEnabled: (v) => set({ aiEnabled: v }),
+}));
+
+/* ────────────── 位置树缓存 ────────────── */
+
+interface PlaceState {
+  tree: PlaceNode[];
+  flat: {
+    id: string;
+    parent_id: string | null;
+    name: string;
+    kind: string;
+    photo: string | null;
+    path: string;
+  }[];
+  loading: boolean;
+  lastError: string | null;
+  refresh: () => Promise<void>;
+}
+
+export const usePlaces = create<PlaceState>((set) => ({
+  tree: [],
+  flat: [],
+  loading: false,
+  lastError: null,
+
+  refresh: async () => {
+    set({ loading: true, lastError: null });
+    try {
+      const [t, f] = await Promise.all([api.placeTree(), api.flatPlaces()]);
+      set({ tree: t.tree, flat: f.places, loading: false });
+    } catch (e) {
+      set({
+        loading: false,
+        lastError: e instanceof Error ? e.message : '加载位置失败',
+      });
+    }
+  },
+}));
+
+/* ────────────── 拍照入库草稿 ────────────── */
+
+interface DraftState {
+  drafts: import('./api').DraftItem[];
+  placeId: string | null;
+  recognizing: boolean;
+  aiUnavailableReason: string | null;
+  photo: { uri: string; name: string; type: string } | null;
+
+  startRecognition: (photo: { uri: string; name: string; type: string }, aiEnabled: boolean) => Promise<void>;
+  setPlace: (id: string | null) => void;
+  renameDraft: (idx: number, name: string) => void;
+  recategorizeDraft: (idx: number, category: string) => void;
+  removeDraft: (idx: number) => void;
+  addManualDraft: () => void;
+  skipAi: () => void;
+  reset: () => void;
+  submit: () => Promise<Item[]>;
+}
+
+export const useDraft = create<DraftState>((set, get) => ({
+  drafts: [],
+  placeId: null,
+  recognizing: false,
+  aiUnavailableReason: null,
+  photo: null,
+
+  /**
+   * 拍照后立即进入「识别中」，同时给出空表单让用户能马上手填。
+   * AI 结果回来后就地填充，不打断用户已经输入的内容。
+   */
+  startRecognition: async (photo, aiEnabled) => {
+    set({
+      photo,
+      drafts: [],
+      recognizing: aiEnabled,
+      aiUnavailableReason: aiEnabled ? null : '已在设置中关闭 AI 识别',
+    });
+
+    if (!aiEnabled) return;
+
+    try {
+      const r = await api.recognize(photo);
+      const current = get().drafts;
+
+      // 用户已经在手填了：只在不覆盖现有内容的前提下补进去
+      if (r.available && r.items.length > 0) {
+        const existingNames = new Set(current.map((d) => d.name.trim()));
+        const added = r.items
+          .filter((it) => !existingNames.has(it.name.trim()))
+          .map((it) => ({
+            name: it.name,
+            category: it.category,
+            confidence: it.confidence,
+            source: 'ai' as const,
+            aiRaw: { name: it.name, category: it.category },
+          }));
+        set({ drafts: [...current, ...added], recognizing: false, aiUnavailableReason: null });
+      } else {
+        set({
+          recognizing: false,
+          aiUnavailableReason: r.reason ?? (r.items.length === 0 ? '没认出来，手动填一下吧' : null),
+        });
+      }
+    } catch (e) {
+      set({
+        recognizing: false,
+        aiUnavailableReason: e instanceof Error ? e.message : 'AI 暂时不可用，手动填就行',
+      });
+    }
+  },
+
+  setPlace: (id) => set({ placeId: id }),
+
+  renameDraft: (idx, name) =>
+    set((s) => {
+      const drafts = [...s.drafts];
+      if (drafts[idx]) {
+        drafts[idx] = {
+          ...drafts[idx]!,
+          name,
+          // 只要用户改过，就算 ai_edited，且保留 aiRaw 供纠错学习
+          source: drafts[idx]!.source === 'ai' ? 'ai' : 'manual',
+        };
+      }
+      return { drafts };
+    }),
+
+  recategorizeDraft: (idx, category) =>
+    set((s) => {
+      const drafts = [...s.drafts];
+      if (drafts[idx]) drafts[idx] = { ...drafts[idx]!, category };
+      return { drafts };
+    }),
+
+  removeDraft: (idx) =>
+    set((s) => ({ drafts: s.drafts.filter((_, i) => i !== idx) })),
+
+  addManualDraft: () =>
+    set((s) => ({
+      drafts: [...s.drafts, { name: '', category: '其他', confidence: 1, source: 'manual' }],
+    })),
+
+  /** 用户不想等 AI：立刻清空识别态，进空表单 */
+  skipAi: () => set({ recognizing: false, aiUnavailableReason: '已跳过 AI，手动填写' }),
+
+  reset: () => set({ drafts: [], photo: null, recognizing: false, aiUnavailableReason: null }),
+
+  submit: async () => {
+    const { drafts, placeId, photo } = get();
+    if (!placeId) throw new Error('请选择存放位置');
+    const valid = drafts.filter((d) => d.name.trim());
+    if (valid.length === 0) throw new Error('至少填一件东西的名称');
+
+    const payload = valid.map((d) => {
+      const isEdited =
+        d.source === 'ai' && d.aiRaw && (d.aiRaw.name !== d.name.trim() || d.aiRaw.category !== d.category);
+      return {
+        name: d.name.trim(),
+        category: d.category,
+        name_source: isEdited ? 'ai_edited' : d.source === 'ai' ? 'ai' : 'manual',
+        category_source: isEdited ? 'ai_edited' : d.source === 'ai' ? 'ai' : 'manual',
+        ai_confidence: d.source === 'ai' ? d.confidence : undefined,
+        ai_raw: d.aiRaw ? JSON.stringify(d.aiRaw) : undefined,
+      };
+    });
+
+    // 离线时逐件入队（照片无法离线上传，提示用户）
+    try {
+      const r = await api.createItems({ items: payload, place_id: placeId, photo: photo ?? undefined });
+      get().reset();
+      return r.items;
+    } catch (e) {
+      const { isNetworkError } = await import('./sync');
+      if (!isNetworkError(e)) throw e;
+
+      // 断网：把每一件排进队列，联网后自动补发
+      const { enqueueOp } = await import('./offline');
+      for (const p of payload) {
+        await enqueueOp('create_item', {
+          name: p.name,
+          category: p.category,
+          place_id: placeId,
+          name_source: p.name_source,
+        });
+      }
+      const { useSync } = await import('./sync');
+      await useSync.getState().refreshPending();
+
+      get().reset();
+      // 返回给 UI 的信号：空数组表示没拿到服务端记录，但没有报错
+      return [];
+    }
+  },
+}));

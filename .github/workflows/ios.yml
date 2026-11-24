@@ -1,0 +1,97 @@
+name: Build unsigned IPA for TrollStore
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - '.github/workflows/ios.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # 固定 Node 22 LTS：Expo SDK 58 的 CLI 在 Node 24 上有 require(esm) 解析问题
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: app/package-lock.json
+
+      - name: 安装依赖
+        working-directory: app
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: 预生成 iOS 工程
+        working-directory: app
+        run: npx expo prebuild --platform ios --clean --no-install
+
+      - name: 安装 Pods
+        working-directory: app/ios
+        run: pod install --repo-update
+
+      - name: 编译（不签名）
+        working-directory: app/ios
+        run: |
+          set -o pipefail
+          WORKSPACE=$(ls -d *.xcworkspace | head -1)
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          echo "Workspace: $WORKSPACE / Scheme: $SCHEME"
+
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            -archivePath build/App.xcarchive \
+            archive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_ENTITLEMENTS="" \
+            ENABLE_BITCODE=NO 2>&1 | tee build.log | tail -100
+
+          # 构建失败就把关键错误捞出来，免得只看到一片日志
+          if [ ! -d build/App.xcarchive ]; then
+            echo "::error::archive 没有生成"
+            grep -iE "error:|fatal error|The following build commands failed" build.log | head -40 || true
+            exit 1
+          fi
+
+      - name: 打包成未签名 IPA
+        working-directory: app/ios
+        run: |
+          set -e
+          APP_PATH=$(find build/App.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -1)
+          echo "App bundle: $APP_PATH"
+          if [ -z "$APP_PATH" ]; then
+            echo "找不到 .app，构建可能失败了"
+            find build -name '*.app' | head -20
+            exit 1
+          fi
+
+          rm -rf Payload App.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          # 去掉可能残留的签名文件，TrollStore 用 CoreTrust 自签
+          rm -rf Payload/*.app/_CodeSignature
+          zip -qry App.ipa Payload
+          ls -lh App.ipa
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: where-is-it-unsigned-ipa
+          path: app/ios/App.ipa
+          retention-days: 90
