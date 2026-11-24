@@ -1,14 +1,29 @@
 import 'react-native-gesture-handler';
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import { useAuth, usePlaces } from './src/store';
+import * as SplashScreen from 'expo-splash-screen';
+import { useAuth } from './src/store';
 import { useSync } from './src/sync';
 import { rescheduleLendReminders } from './src/notifications';
+
+/**
+ * 启动图要一直显示到认证状态读完为止。
+ *
+ * 不这么做的话，原生启动图会在 JS 引擎起来后立刻消失，
+ * 而此时 init() 还没跑完（要读 SecureStore 里存的 token），
+ * 用户看到的是纯白屏闪一下——比多看半秒 Logo 难看得多。
+ *
+ * 调用要放在模块顶层，早于任何 await。
+ */
+SplashScreen.preventAutoHideAsync().catch(() => {
+  /* 已经隐藏过就会抛错，忽略 */
+});
 
 export default function RootLayout() {
   const { init, ready, token } = useAuth();
   const { sync, pull } = useSync();
+  const [hidden, setHidden] = useState(false);
 
   useEffect(() => {
     init();
@@ -36,6 +51,13 @@ export default function RootLayout() {
       clearInterval(timer);
     };
   }, [ready, token, sync, pull]);
+
+  // 认证状态读完就收起启动图
+  useEffect(() => {
+    if (!ready || hidden) return;
+    setHidden(true);
+    SplashScreen.hideAsync().catch(() => {});
+  }, [ready, hidden]);
 
   if (!ready) return null;
 

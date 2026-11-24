@@ -152,6 +152,12 @@ routes.post('/sync/push', async (c) => {
                 place_id: string;
                 note?: string | null;
                 name_source?: 'ai' | 'manual' | 'ai_edited';
+                // AI 相关字段必须一起搬，否则离线录入的识别结果
+                // 会被当成人工填的：准确率统计失真、
+                // 「AI 识别后又改过」也判断不出来
+                category_source?: 'ai' | 'manual' | 'ai_edited';
+                ai_confidence?: number | null;
+                ai_raw?: string | null;
               };
               return createItem(db, {
                 name: p.name,
@@ -159,6 +165,9 @@ routes.post('/sync/push', async (c) => {
                 place_id: p.place_id,
                 note: p.note ?? null,
                 name_source: p.name_source ?? 'manual',
+                category_source: p.category_source ?? 'manual',
+                ai_confidence: p.ai_confidence ?? null,
+                ai_raw: p.ai_raw ?? null,
                 created_by: userId,
               });
             }

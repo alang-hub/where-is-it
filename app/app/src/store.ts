@@ -224,6 +224,13 @@ export const useDraft = create<DraftState>((set, get) => ({
       if (!isNetworkError(e)) throw e;
 
       // 断网：把每一件排进队列，联网后自动补发
+      //
+      // 注意要搬全字段。之前这里只传了 name/category/place_id/name_source，
+      // 于是离线录入的 AI 结果全部退化成 manual：
+      //   - category_source 丢了 → AI 给的分类被当成人填的
+      //   - ai_confidence 丢了   → AI 准确率统计失真
+      //   - ai_raw 丢了          → 之后没法判断「AI 识别后又改过」
+      // 照片本来就传不了（队列是 JSON），这一点在 UI 上另有提示。
       const { enqueueOp } = await import('./offline');
       for (const p of payload) {
         await enqueueOp('create_item', {
@@ -231,6 +238,9 @@ export const useDraft = create<DraftState>((set, get) => ({
           category: p.category,
           place_id: placeId,
           name_source: p.name_source,
+          category_source: p.category_source,
+          ai_confidence: p.ai_confidence,
+          ai_raw: p.ai_raw,
         });
       }
       const { useSync } = await import('./sync');

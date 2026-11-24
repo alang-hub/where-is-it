@@ -250,6 +250,49 @@ async function main() {
     else bad('离线推送执行失败', JSON.stringify(push.body.results));
   } else bad('sync/push 失败', `HTTP ${push.status}`);
 
+  // AI 字段必须原样落库。
+  // 之前离线补发只搬了 name_source，category_source / ai_confidence / ai_raw
+  // 全丢，导致离线录入的识别结果被当成人工填写：
+  // AI 准确率统计失真，「AI 识别后又改过」也判断不出来。
+  {
+    const opId = `联调-ai字段-${Date.now()}`;
+    const raw = JSON.stringify({ name: 'AI 原话', category: '电源' });
+    const p2 = await call('POST', '/sync/push', {
+      ops: [
+        {
+          op_id: opId,
+          kind: 'create_item',
+          at: Date.now(),
+          payload: {
+            name: '白色65W充电头',
+            category: '电源',
+            place_id: boxId,
+            name_source: 'ai_edited',
+            category_source: 'ai_edited',
+            ai_confidence: 0.83,
+            ai_raw: raw,
+          },
+        },
+      ],
+    });
+    const itemId = p2.body?.results?.[0]?.item?.id;
+    if (!itemId) {
+      bad('离线补发 AI 字段：没有返回 item');
+    } else {
+      const detail = await call('GET', `/items/${itemId}`);
+      const it = detail.body?.item ?? {};
+      const checks = [
+        ['name_source', it.name_source, 'ai_edited'],
+        ['category_source', it.category_source, 'ai_edited'],
+        ['ai_confidence', it.ai_confidence, 0.83],
+        ['ai_raw', it.ai_raw, raw],
+      ];
+      const wrong = checks.filter(([, got, want]) => got !== want);
+      if (wrong.length === 0) ok('离线补发保留全部 AI 字段');
+      else bad('离线补发丢失 AI 字段', wrong.map(([k, g]) => `${k}=${g}`).join(', '));
+    }
+  }
+
   console.log('\n═══ 7. 统计 / 超期 / 导出 / 建议 ═══');
   const st = await call('GET', '/stats');
   if (st.status === 200) {
