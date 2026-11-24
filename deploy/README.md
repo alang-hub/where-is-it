@@ -65,10 +65,16 @@ vi .env
 DOMAIN=shiwu.你的域名.com
 ADMIN_EMAIL=你的邮箱@example.com
 CF_API_TOKEN=你的_token
-BOOTSTRAP_PIN=改成你自己的密码
+SETUP_CODE=家里随便定一个 8 位码
 ```
 
-**`BOOTSTRAP_PIN` 一定要改**，默认 `1234`，服务一上线就是公网可达。
+**这里不填任何账号密码。** 账号由你在网页上自己注册（下一步）。
+
+`SETUP_CODE` 是邀请码，家人注册时要用。不填的话每次启动会随机生成一个，打在容器日志里：
+
+```bash
+docker compose logs sidecar | grep 邀请码
+```
 
 `AI_API_KEY` 可以先留空——所有功能都能手动用，只是不自动识别图片。
 
@@ -108,8 +114,31 @@ docker compose logs -f caddy
 
 ---
 
-## 4. 验证
+## 4. 注册第一个账号
 
+浏览器打开 `http://NAS的内网IP:8090`，直接就是注册界面（因为库里还没有账号，程序不会预置默认账号）。
+
+填一个名字和你自己的密码，点「创建并进入」。**这个账号会成为管理员。**
+
+### 家人怎么加入
+
+1. 你（管理员）在网页右上有邀请码 —— 或者在 NAS 上查：
+   ```bash
+   docker compose logs sidecar | grep 邀请码
+   ```
+2. 把这个 8 位码发给家人
+3. 他们打开同一个网址 → 点「还没有账号？注册」→ 填名字、密码、邀请码
+
+不是谁都能注册，是因为邀请码只有能看容器日志的人才知道。
+猜错邀请码会按 IP 限流。
+
+### 为什么不用「随便注册」
+
+这个服务会暴露在家里局域网（以后可能还有公网 IPv6）。
+如果谁打开网址都能注册，那等于把家门钥匙挂在门口。
+
+---
+## 5. 验证
 浏览器打开 `https://你的域名` → 点 **服务状态** 页签：
 
 | 看什么 | 正常值 |
@@ -124,7 +153,7 @@ docker compose logs -f caddy
 
 ---
 
-## 5. 出问题怎么查
+## 6. 出问题怎么查
 
 ### 构建失败
 
@@ -192,7 +221,7 @@ docker compose restart sidecar
 
 ---
 
-## 6. 数据与备份
+## 7. 数据与备份
 
 ```
 deploy/data/app/sidecar.db     数据库
@@ -212,7 +241,7 @@ rsync -av ./data/app/photos/ /另一个卷/photos-backup/
 
 ---
 
-## 7. 只用内网（先不上公网）
+## 8. 只用内网（先不上公网）
 
 不想折腾域名证书：
 
@@ -231,7 +260,7 @@ docker compose up -d --build
 
 ---
 
-## 8. 更新版本
+## 9. 更新版本
 
 ```bash
 # 传新代码上去后
@@ -242,7 +271,7 @@ docker compose up -d --build
 
 ---
 
-## 9. 常用命令
+## 10. 常用命令
 
 ```bash
 docker compose ps                    # 状态

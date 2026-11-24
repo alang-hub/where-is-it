@@ -85,13 +85,15 @@
 # NAS 上：deploy/ 和 sidecar/ 要在同一个目录下
 cd /vol1/1000/docker/whereis-it/deploy
 cp .env.example .env
-vi .env                     # 填 DOMAIN、ADMIN_EMAIL、CF_API_TOKEN、BOOTSTRAP_PIN
+vi .env                     # 填 DOMAIN、ADMIN_EMAIL、CF_API_TOKEN、SETUP_CODE
 docker compose up -d --build
 ```
 
 镜像在 NAS 上本地构建，第一次 3–8 分钟。
 
-首次启动会自动创建管理员账号（默认 `管理员` / `1234`，由 `.env` 的 `BOOTSTRAP_*` 控制），**这个密码一定要改**。
+**账号自己注册。** 第一次打开网页，填名字和密码就会创建管理员账号 —— 程序不会预置任何默认账号。
+
+之后家人注册需要邀请码，详见 [deploy/README.md](deploy/README.md#3-注册第一个账号)。
 
 验证：
 ```bash
