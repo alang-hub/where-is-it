@@ -12,6 +12,7 @@ import {
   Dimensions,
   Platform,
   Image,
+  Alert,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImageManipulator from 'expo-image-manipulator';
@@ -204,14 +205,29 @@ export default function ScanScreen() {
     setBusy(true);
     try {
       const created = await submit();
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       closeSheet();
 
       if (created.length === 0) {
-        // 断网：已经排进本地队列，回首页让用户看到「待同步」提示
+        /*
+          离线入队：文字进了本地队列，但照片没存下来。
+
+          这里必须弹窗明说，不能只给个成功震动就跳走——
+          用户会以为照片也一起存好了，等联网同步完才发现只剩文字，
+          那时候早就不记得拍的是什么了。
+        */
+        // 从 store 直接读最新值：submit 内部刚 set，本次渲染的闭包还是旧的 null
+        const warning = useDraft.getState().lastSubmitWarning;
+        if (warning) {
+          await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+          Alert.alert('先记下了，但照片没存', warning, [{ text: '知道了' }]);
+        } else {
+          await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        }
         router.push('/home');
         return;
       }
+
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
 
       if (created.length === 1) {
         router.push(`/item/${created[0]!.id}`);

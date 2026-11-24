@@ -158,9 +158,20 @@ function fuzzySearch(db: DB, q: string, limit: number): RawHit[] {
   const needle = terms.join('');
   if (needle.length < 1) return [];
 
-  // 太短就跳过——单字会把整个库捞出来
-  const minLen = needle.length <= 2 ? needle.length : 2;
-  if (needle.length < minLen) return [];
+  // 单字不进模糊路：字符覆盖率只有 1 个字时，
+  // 任何名字里带这个字的记录都拿满分（hitCount/chars = 1/1），
+  // 于是搜「物」把库里 20 件「物品N」全捞出来。
+  //
+  // 之前这里写的是：
+  //   const minLen = needle.length <= 2 ? needle.length : 2;
+  //   if (needle.length < minLen) return [];
+  // minLen 恒等于 needle.length，判断永远为 false——等于没挡。
+  // 死代码比没有代码更危险：读代码的人以为这里有保护。
+  //
+  // 这里要求至少 2 个字符才做字符覆盖率模糊匹配。
+  // 单字仍能命中 FTS 的精确分词（keywordSearch 那一路），
+  // 只是不再靠"沾一个字"污染结果。
+  if (needle.length < 2) return [];
 
   const rows = db
     .prepare(

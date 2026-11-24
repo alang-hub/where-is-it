@@ -56,13 +56,31 @@ export function getSetupCode(): { code: string; generated: boolean } {
   return { code: cachedRandomCode, generated: cachedGenerated };
 }
 
+/**
+ * 取客户端 IP，用于登录/邀请码限流。
+ *
+ * 关键：**默认不信 X-Forwarded-For**。
+ *
+ * 这个服务是内网直连 HTTP（compose 里没有反向代理），
+ * 任何人都能自己发一个 `X-Forwarded-For: 1.2.3.4` 头。
+ * 之前无条件信它，等于限流可以随便绕过：
+ * 每换一个假 IP 就有 5 次新的 PIN 尝试，6 位密码几小时就撞开。
+ *
+ * 只有显式设了 TRUST_PROXY=1（前面确实有可信反向代理）时才读 XFF。
+ * 拿不到 IP 时统一落到 'unknown' 聚合——
+ * 宁可让所有请求共用一个限流桶，也不要让攻击者靠伪造头分流。
+ */
 function clientIp(c: { req: { header: (n: string) => string | undefined } }): string {
-  const xff = c.req.header('x-forwarded-for');
-  if (xff) {
-    const first = xff.split(',')[0]?.trim();
-    if (first) return first;
+  if ((process.env.TRUST_PROXY ?? '').trim() === '1') {
+    const xff = c.req.header('x-forwarded-for');
+    if (xff) {
+      const first = xff.split(',')[0]?.trim();
+      if (first) return first;
+    }
+    const real = c.req.header('x-real-ip')?.trim();
+    if (real) return real;
   }
-  return c.req.header('x-real-ip') ?? 'unknown';
+  return c.req.header('x-real-ip')?.trim() || 'unknown';
 }
 
 function issueToken(db: DB, userId: number): { token: string; expires_at: number } {

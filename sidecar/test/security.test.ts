@@ -272,3 +272,57 @@ describe('★ 无认证的接口', () => {
     _resetRateLimiter();
   });
 });
+
+describe('★ 登录限流不能被伪造 X-Forwarded-For 绕过（回归）', () => {
+  const savedTrustProxy = process.env.TRUST_PROXY;
+  beforeEach(() => {
+    _resetRateLimiter();
+    // 家庭直连部署没有可信代理，测试默认这一档
+    delete process.env.TRUST_PROXY;
+  });
+
+  test('每次换一个假 XFF 的暴力尝试仍会被锁定', async () => {
+    const db = freshDb();
+    const app = createApp({ db, dataDir: '/tmp/test-xff' });
+
+    let sawLock = false;
+    for (let i = 1; i <= RATE_LIMIT_CONFIG.MAX_ATTEMPTS + 1; i++) {
+      const res = await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-forwarded-for': `10.9.9.${i}`, // 每次都伪造一个新 IP
+        },
+        body: JSON.stringify({ name: 'nobody', pin: 'wrongpin' }),
+      });
+      if (res.status === 429) {
+        sawLock = true;
+        break;
+      }
+    }
+
+    // 修复前：每个假 IP 都是独立的限流桶，永远锁不住 → 6 位 PIN 可无限撞
+    assert.ok(sawLock, '伪造 XFF 不该让限流失效');
+  });
+
+  test('显式 TRUST_PROXY=1 时仍采信 XFF（真代理场景不回归）', async () => {
+    process.env.TRUST_PROXY = '1';
+    try {
+      const db = freshDb();
+      const app = createApp({ db, dataDir: '/tmp/test-xff-trusted' });
+
+      // 两个不同 XFF 各失败 1 次，都不该锁
+      for (const ip of ['203.0.113.1', '203.0.113.2']) {
+        const res = await app.request('/api/auth/login', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-forwarded-for': ip },
+          body: JSON.stringify({ name: 'nobody', pin: 'wrongpin' }),
+        });
+        assert.equal(res.status, 401, `可信代理下 ${ip} 的首次失败不该被锁`);
+      }
+    } finally {
+      if (savedTrustProxy === undefined) delete process.env.TRUST_PROXY;
+      else process.env.TRUST_PROXY = savedTrustProxy;
+    }
+  });
+});

@@ -109,6 +109,13 @@ interface DraftState {
   recognizing: boolean;
   aiUnavailableReason: string | null;
   photo: { uri: string; name: string; type: string } | null;
+  /**
+   * 上次提交时的警告（目前只有一种：离线入队导致照片没存下来）。
+   *
+   * 不能只靠「返回空数组」让 UI 猜：空数组也可能只是服务端返回了 0 件。
+   * 明确带一句话，界面才能诚实地告诉用户「文字存了，照片没存」。
+   */
+  lastSubmitWarning: string | null;
 
   startRecognition: (photo: { uri: string; name: string; type: string }, aiEnabled: boolean) => Promise<void>;
   setPlace: (id: string | null) => void;
@@ -129,6 +136,7 @@ export const useDraft = create<DraftState>((set, get) => ({
   recognizing: false,
   aiUnavailableReason: null,
   photo: null,
+  lastSubmitWarning: null,
 
   /**
    * 拍照后立即进入「识别中」，同时给出空表单让用户能马上手填。
@@ -219,9 +227,17 @@ export const useDraft = create<DraftState>((set, get) => ({
   /** 用户不想等 AI：立刻清空识别态，进空表单 */
   skipAi: () => set({ recognizing: false, aiUnavailableReason: '已跳过 AI，手动填写' }),
 
-  reset: () => set({ drafts: [], photo: null, recognizing: false, aiUnavailableReason: null }),
+  reset: () => set({
+    drafts: [],
+    photo: null,
+    recognizing: false,
+    aiUnavailableReason: null,
+    // 警告要在 reset 之后留给 UI 读取，所以这里不清；下一次 submit 开头清
+  }),
 
   submit: async () => {
+    // 每次提交先清掉上一次的警告，避免上次离线丢照片的提示一直挂着
+    set({ lastSubmitWarning: null });
     const { drafts, placeId, photo } = get();
     if (!placeId) throw new Error('请选择存放位置');
     const valid = drafts.filter((d) => d.name.trim());
@@ -286,6 +302,14 @@ export const useDraft = create<DraftState>((set, get) => ({
       await useSync.getState().refreshPending();
 
       get().reset();
+      // 照片无法进 JSON 队列：不告诉用户就等于骗他「都存好了」。
+      // 联网后文字会自动补发，但那张照片永远没了，得让他现在就知道。
+      if (photo) {
+        set({
+          lastSubmitWarning:
+            '东西已记下，联网后自动同步；但这次是离线录入，照片没能保存，联网后记得补拍一张。',
+        });
+      }
       // 返回给 UI 的信号：空数组表示没拿到服务端记录，但没有报错
       return [];
     }
