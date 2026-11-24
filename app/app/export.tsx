@@ -51,14 +51,22 @@ export default function ExportScreen() {
         return;
       }
 
-      // CSV 交给系统浏览器：会触发下载，用户可以存到文件 App 再用 Excel 打开
-      const { Linking } = await import('react-native');
-      const ok = await Linking.canOpenURL(url);
-      if (ok) {
-        await Linking.openURL(url);
-      } else {
-        throw new Error('系统无法打开这个链接');
-      }
+      // CSV 同样要带 token 用 fetch 取。之前用 Linking.openURL 裸地址，
+      // 系统浏览器 GET 带不上 Authorization header → 必然拿到 401 的 JSON，
+      // 用户存的"CSV"其实是一行错误提示。
+      const res = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
+      if (!res.ok) throw new Error(`导出失败（${res.status}）`);
+      const csv = await res.text();
+      if (!csv.trim()) throw new Error('导出内容是空的');
+
+      // 通过系统分享面板交给用户：iOS 上可选"存储到文件"另存为 .csv，
+      // 再交给 Excel/Numbers 打开。Share 是 RN 内置，无需额外原生依赖。
+      const { Share } = await import('react-native');
+      const stamp = new Date().toISOString().slice(0, 10);
+      await Share.share(
+        { message: csv, title: `东西清单-${stamp}.csv` },
+        { dialogTitle: '保存清单（可存储到文件后用 Excel 打开）' },
+      );
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (e) {
       Alert.alert('导出失败', e instanceof Error ? e.message : '未知错误');

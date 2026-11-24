@@ -34,6 +34,17 @@ export class UnauthorizedError extends ApiError {
   }
 }
 
+/**
+ * 全局 401 监听：token 在运行期失效（被别处 logout-all 踢下线、服务端清理过期）
+ * 时，光在每个页面弹"登录已失效"不够——界面会卡在已登录态反复报错。
+ * 由 _layout 注册处理器：清本地 token + 跳登录页。
+ * 用回调而非直接 import store/router，避开 api ↔ store 循环依赖。
+ */
+let unauthorizedHandler: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
 /* ────────────────── 配置存取 ────────────────── */
 
 export async function getServerConfig(): Promise<{ primary: string; fallback: string }> {
@@ -175,6 +186,11 @@ interface RequestOptions {
   timeout?: number;
   /** 跳过认证头（登录接口用） */
   anonymous?: boolean;
+  /**
+   * 该接口的 401 是业务校验失败，不是 token 失效。
+   * 例如 change-pin 填错旧密码也返回 401——不该触发全局登出。
+   */
+  silent401?: boolean;
 }
 
 async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
@@ -209,8 +225,12 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
         opts.timeout ?? PRIMARY_TIMEOUT,
       );
 
-      // 401 是业务信号，不是网络问题，直接抛
+      // 401 是业务信号，不是网络问题，直接抛。
+      // 非匿名请求（带 token）的 401 说明 token 在运行期失效了，
+      // 通知全局处理器清 token 并跳登录页，避免界面卡在已登录态反复报错。
+      // 登录/注册是 anonymous，它们的 401 只是密码错，不该触发全局登出。
       if (res.status === 401) {
+        if (!opts.anonymous && !opts.silent401) unauthorizedHandler?.();
         throw new UnauthorizedError();
       }
 
@@ -370,6 +390,8 @@ export const api = {
     request<{ ok: boolean }>('/api/auth/change-pin', {
       method: 'POST',
       body: { old_pin, new_pin },
+      // 旧密码填错也是 401，但那是业务错误，不该把用户踢下线
+      silent401: true,
     }),
 
   /* 位置 */

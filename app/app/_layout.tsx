@@ -1,11 +1,12 @@
 import 'react-native-gesture-handler';
 import React, { useEffect, useState } from 'react';
-import { Stack } from 'expo-router';
+import { Stack, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
 import { useAuth } from './src/store';
 import { useSync } from './src/sync';
 import { rescheduleLendReminders } from './src/notifications';
+import { setUnauthorizedHandler, clearToken } from './src/api';
 
 /**
  * 启动图要一直显示到认证状态读完为止。
@@ -23,11 +24,23 @@ SplashScreen.preventAutoHideAsync().catch(() => {
 export default function RootLayout() {
   const { init, ready, token } = useAuth();
   const { sync, pull } = useSync();
+  const router = useRouter();
   const [hidden, setHidden] = useState(false);
 
   useEffect(() => {
     init();
   }, []);
+
+  // token 运行期失效（被别处踢下线/过期）：所有业务请求会 401，
+  // 这里统一清掉本地登录态并回登录页，而不是让每个页面各弹一次错还卡在已登录态。
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearToken().catch(() => {});
+      useAuth.setState({ token: null, user: null });
+      router.replace('/login');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [router]);
 
   // 登录后：先做一次完整同步，再排期借出提醒
   useEffect(() => {

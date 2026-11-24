@@ -107,7 +107,10 @@ export async function rescheduleLendReminders(): Promise<{ scheduled: number; ov
 
       // 借出超过一周，提醒一次问问还了没
       if (!l.due_at && l.days_out >= 7) {
-        const remindAt = new Date(now + 60_000);
+        // 目标：明天早上 9 点。之前是 new Date(now+60s) 再 setHours(9)，
+        // 晚上打开 App 时会把提醒时间设到「今天早上 9 点」——已经是过去，
+        // getTime()>now 为 false，这条提醒永远排不上。改成从「明天」起算。
+        const remindAt = new Date(now + 86_400_000);
         remindAt.setHours(9, 0, 0, 0);
         if (remindAt.getTime() > now) {
           await Notifications.scheduleNotificationAsync({

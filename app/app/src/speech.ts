@@ -168,6 +168,20 @@ export function useSpeech(opts: UseSpeechOptions = {}) {
     setState({ listening: false, transcript: '', partial: '', error: null, available: true, requesting: false });
   }, []);
 
+  // 卸载时停掉识别：用户在听写中按返回键切页，语音还会在后台继续，
+  // 结果回调打到已经卸载的页面（onResult 闭包里 fetch/导航都已失效）。
+  useEffect(() => {
+    return () => {
+      if (!WEB) {
+        try {
+          ExpoSpeechRecognitionModule.stop();
+        } catch {
+          /* 已经停了 */
+        }
+      }
+    };
+  }, []);
+
   return { ...state, start, stop, reset };
 }
 

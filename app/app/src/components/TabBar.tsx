@@ -43,7 +43,9 @@ export function TabBar({ active, dark = false }: { active: TabKey; dark?: boolea
             onPress={() => {
               if (on) return;
               Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-              router.push(t.href);
+              // 用 replace 而非 push：_layout 用的是 Stack，push 会每次切 tab
+              // 都往栈里压一页，来回切几次后按返回要退好几遍、还看到重复页面。
+              router.replace(t.href);
             }}
             style={({ pressed }) => [styles.tab, { opacity: pressed ? 0.55 : 1 }]}
             accessibilityRole="tab"
