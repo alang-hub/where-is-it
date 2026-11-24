@@ -60,7 +60,10 @@ export function serveStatic() {
     const full = normalize(join(root, decoded));
 
     // 双保险：解析后必须严格是 root 的直接子项
-    if (full !== join(root, decoded) || !full.startsWith(root + sep)) {
+    // 只接受单层文件名，且解析后必须落在 photos 目录内。
+    // `full !== join(root, decoded)` 曾在这里，但它永远为假（full 本来就是那样拼的），
+    // 真正的边界是下面的 startsWith(root + sep)。
+    if (!full.startsWith(root + sep)) {
       return c.json({ error: '非法路径' }, 403);
     }
 
@@ -70,6 +73,10 @@ export function serveStatic() {
       return new Response(new Uint8Array(buf), {
         headers: {
           'content-type': type,
+          // 防内容嗅探：即使上传的图片头部后面拼了 HTML/脚本，
+          // 浏览器也会按这里的 content-type 当图片处理，不会当 HTML 执行。
+          // /photos 是免认证的（App 显示图片不需要 token），这层头很关键。
+          'x-content-type-options': 'nosniff',
           // 文件名带内容哈希，可以长期缓存
           'cache-control': 'public, max-age=31536000, immutable',
         },

@@ -273,7 +273,11 @@ export interface SearchOptions {
  * 返回按 score 降序的命中列表。
  */
 export function search(db: DB, opts: SearchOptions): Hit[] {
-  const limit = Math.min(Math.max(opts.limit ?? 12, 1), 50);
+  // NaN 归一化：Math.min(Math.max(NaN, 1), 50) 还是 NaN，
+  // 拼进 SQL 的 LIMIT NaN 会让查询返回空，而不是「用默认值」。
+  // 调用方若传了 Number('abc') 就是 NaN，这里兜底成 12。
+  const rawLimit = Number(opts.limit);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 50) : 12;
   const q = opts.q?.trim() ?? '';
 
   const rankings: { hits: RawHit[]; weight: number; label: string }[] = [

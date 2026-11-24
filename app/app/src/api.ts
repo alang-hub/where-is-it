@@ -45,23 +45,46 @@ export function setUnauthorizedHandler(fn: (() => void) | null): void {
   unauthorizedHandler = fn;
 }
 
+/**
+ * 给绕开 request() 的调用方（例如导出页的裸 fetch）复用全局 401 处理。
+ * 不导出 handler 本身，避免页面拿到后自行决定是否登出。
+ */
+export function notifyUnauthorized(): void {
+  unauthorizedHandler?.();
+}
+
 /* ────────────────── 配置存取 ────────────────── */
 
+/**
+ * 内存缓存
+ *
+ * 每次请求都读 4 个 AsyncStorage key（主/备地址 + 上次成功的地址 + 时间），
+ * photoUrl 每张图也要读一遍——首页 50 张图就是 200 次跨桥调用。
+ * 配置只在设置页改，模块里缓存一份即可；写配置时同步更新缓存。
+ */
+let configCache: { primary: string; fallback: string } | null = null;
+let preferredCache: { value: string | null; at: number } | null = null;
+
 export async function getServerConfig(): Promise<{ primary: string; fallback: string }> {
+  if (configCache) return configCache;
   const [p, f] = await Promise.all([
     AsyncStorage.getItem(PRIMARY_KEY),
     AsyncStorage.getItem(FALLBACK_KEY),
   ]);
-  return { primary: p ?? '', fallback: f ?? '' };
+  configCache = { primary: p ?? '', fallback: f ?? '' };
+  return configCache;
 }
 
 export async function setServerConfig(primary: string, fallback: string): Promise<void> {
+  const next = { primary: normalizeBase(primary), fallback: normalizeBase(fallback) };
   await Promise.all([
-    AsyncStorage.setItem(PRIMARY_KEY, normalizeBase(primary)),
-    AsyncStorage.setItem(FALLBACK_KEY, normalizeBase(fallback)),
+    AsyncStorage.setItem(PRIMARY_KEY, next.primary),
+    AsyncStorage.setItem(FALLBACK_KEY, next.fallback),
+    AsyncStorage.removeItem(PREFERRED_KEY),
+    AsyncStorage.removeItem(PREFERRED_AT_KEY),
   ]);
-  await AsyncStorage.removeItem(PREFERRED_KEY);
-  await AsyncStorage.removeItem(PREFERRED_AT_KEY);
+  configCache = next;
+  preferredCache = { value: null, at: 0 };
 }
 
 /**
@@ -84,7 +107,13 @@ function normalizeBase(url: string): string {
 
   if (!hasScheme) {
     // 取出主机部分（去掉可能的路径和端口）
-    const host = (t.split('/')[0] ?? '').split(':')[0]!.toLowerCase().trim();
+    // 注意 IPv6 带方括号时不能按 ':' 切：`[::1]:3000`.split(':')[0] 只会得到 '['
+    const authority = t.split('/')[0] ?? '';
+    const bracketed = authority.startsWith('[');
+    const host = bracketed
+      ? authority.slice(1, authority.indexOf(']') > 0 ? authority.indexOf(']') : undefined).toLowerCase()
+      : authority.split(':')[0]!.toLowerCase().trim();
+    const looksIpv6 = bracketed || authority.split(':').length > 2;
 
     const isLan =
       host === 'localhost' ||
@@ -96,8 +125,12 @@ function normalizeBase(url: string): string {
       /^10\./.test(host) ||
       /^192\.168\./.test(host) ||
       /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      // IPv6 字面量
-      /^\[?[0-9a-f:]+:[0-9a-f:]+\]?$/i.test(host);
+      // Tailscale 的 100.64.0.0/10 也是明文 HTTP 的常见家庭组网地址。
+      // 用户从备用地址提示里复制 `100.x.x.x:3000` 时通常会漏掉 http://，
+      // 不能再按公网域名补成 https://，否则备用地址永远连不上。
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
+      // IPv6 字面量（家用 NAS 常只开明文 HTTP）
+      looksIpv6;
 
     if (isLan) scheme = 'http://';
   }
@@ -128,7 +161,16 @@ export function describeBaseHint(raw: string): string | null {
  */
 const isWeb = typeof window !== 'undefined' && typeof document !== 'undefined';
 
+/**
+ * 内存兜底 token：持久化存储（SecureStore / AsyncStorage）写失败时，
+ * 至少让当前会话能用——否则登录显示成功，但 request() 每次 getToken()
+ * 都读到 null，紧接着所有请求 401，用户被莫名踢回登录页。
+ * 代价是重启后需要重新登录（存储确实没写进去），但当前会话不会立刻崩。
+ */
+let memoryToken: string | null = null;
+
 export async function getToken(): Promise<string | null> {
+  if (memoryToken) return memoryToken;
   try {
     if (isWeb) return await AsyncStorage.getItem(TOKEN_KEY);
     return await SecureStore.getItemAsync(TOKEN_KEY);
@@ -138,43 +180,62 @@ export async function getToken(): Promise<string | null> {
 }
 
 export async function setToken(token: string): Promise<void> {
+  memoryToken = token;
   try {
     if (isWeb) await AsyncStorage.setItem(TOKEN_KEY, token);
     else await SecureStore.setItemAsync(TOKEN_KEY, token);
   } catch {
-    // 存不进去也不该阻断登录流程，退到内存由调用方持有
+    // 持久化失败：内存 token 已设，当前会话可用；下次冷启动要重新登录。
+    console.warn('[token] 持久化失败，本次登录仅在应用运行期间有效');
   }
 }
 
 export async function clearToken(): Promise<void> {
+  memoryToken = null;
   try {
     if (isWeb) await AsyncStorage.removeItem(TOKEN_KEY);
     else await SecureStore.deleteItemAsync(TOKEN_KEY);
   } catch {
-    /* 忽略 */
+    // 存储删除失败：内存已清，本次会话不会再以旧身份请求。
+    // 极端情况下冷启动可能读回旧 token（Keychain 删不掉），但比串号时继续用旧身份好。
+    console.warn('[token] 清除持久化 token 失败');
   }
 }
 
 /* ────────────────── 地址选择 ────────────────── */
 
+async function getPreferred(): Promise<{ value: string | null; at: number }> {
+  if (preferredCache) return preferredCache;
+  const [value, at] = await Promise.all([
+    AsyncStorage.getItem(PREFERRED_KEY),
+    AsyncStorage.getItem(PREFERRED_AT_KEY),
+  ]);
+  preferredCache = { value, at: Number(at ?? 0) };
+  return preferredCache;
+}
+
 async function currentBases(): Promise<string[]> {
   const { primary, fallback } = await getServerConfig();
-  const preferred = await AsyncStorage.getItem(PREFERRED_KEY);
-  const at = Number((await AsyncStorage.getItem(PREFERRED_AT_KEY)) ?? 0);
-  const fresh = Date.now() - at < PREFERRED_TTL;
+  const preferred = await getPreferred();
+  const fresh = Date.now() - preferred.at < PREFERRED_TTL;
 
   const bases = [primary, fallback].filter(Boolean);
   if (!bases.length) throw new ApiError(0, '还没设置服务器地址');
 
   // 最近成功的地址优先，省掉一次超时等待
-  if (fresh && preferred === 'fallback' && fallback) return [fallback, primary].filter(Boolean);
+  if (fresh && preferred.value === 'fallback' && fallback) return [fallback, primary].filter(Boolean);
   return bases;
 }
 
 async function rememberPreferred(base: string): Promise<void> {
   const { primary } = await getServerConfig();
-  await AsyncStorage.setItem(PREFERRED_KEY, base === primary ? 'primary' : 'fallback');
-  await AsyncStorage.setItem(PREFERRED_AT_KEY, String(Date.now()));
+  const value = base === primary ? 'primary' : 'fallback';
+  const at = Date.now();
+  preferredCache = { value, at };
+  await Promise.all([
+    AsyncStorage.setItem(PREFERRED_KEY, value),
+    AsyncStorage.setItem(PREFERRED_AT_KEY, String(at)),
+  ]);
 }
 
 /* ────────────────── 请求 ────────────────── */
@@ -225,15 +286,9 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
         opts.timeout ?? PRIMARY_TIMEOUT,
       );
 
-      // 401 是业务信号，不是网络问题，直接抛。
-      // 非匿名请求（带 token）的 401 说明 token 在运行期失效了，
-      // 通知全局处理器清 token 并跳登录页，避免界面卡在已登录态反复报错。
-      // 登录/注册是 anonymous，它们的 401 只是密码错，不该触发全局登出。
-      if (res.status === 401) {
-        if (!opts.anonymous && !opts.silent401) unauthorizedHandler?.();
-        throw new UnauthorizedError();
-      }
-
+      // 先解析响应体，401 也要拿到后端给的具体文案。
+      // 之前在解析前就抛 UnauthorizedError()，把「密码错误」「原密码不对」
+      // 等有信息量的提示全换成了硬编码的「登录已失效」，用户被误导。
       const text = await res.text();
       let data: unknown;
       try {
@@ -241,9 +296,20 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
       } catch {
         data = { raw: text };
       }
+      const serverError = (data as { error?: string })?.error;
+
+      // 401 是业务信号，不是网络问题，直接抛。
+      // 非匿名请求（带 token）的 401 多半是 token 在运行期失效了，
+      // 通知全局处理器清 token 并跳登录页，避免界面卡在已登录态反复报错。
+      // 登录/注册是 anonymous、改密码是 silent401 —— 它们的 401 只是校验失败，
+      // 不该触发全局登出，文案也要如实显示后端的「名字或密码不对 / 原密码不对」。
+      if (res.status === 401) {
+        if (!opts.anonymous && !opts.silent401) unauthorizedHandler?.();
+        throw new UnauthorizedError(serverError ?? '登录已失效，请重新登录');
+      }
 
       if (!res.ok) {
-        const msg = (data as { error?: string })?.error ?? `请求失败（${res.status}）`;
+        const msg = serverError ?? `请求失败（${res.status}）`;
         throw new ApiError(res.status, msg);
       }
 
@@ -420,8 +486,18 @@ export const api = {
 
   deletePlace: (id: string) => request<{ ok: boolean }>(`/api/places/${id}`, { method: 'DELETE' }),
 
-  placeItems: (id: string, descendants = true) =>
-    request<{ items: Item[] }>(`/api/places/${id}/items?descendants=${descendants ? '1' : '0'}`),
+  /**
+   * 位置里的物品。
+   * 后端按 limit/cursor 分页；返回 next_cursor 不为空就说明还有下一页，
+   * 别再像以前那样把 200 条当成全部。
+   */
+  placeItems: (id: string, descendants = true, limit = 200, cursor?: string) => {
+    const qs = new URLSearchParams({ descendants: descendants ? '1' : '0', limit: String(limit) });
+    if (cursor) qs.set('cursor', cursor);
+    return request<{ items: Item[]; next_cursor: string | null }>(
+      `/api/places/${id}/items?${qs.toString()}`,
+    );
+  },
 
   /* 物品 */
   items: (params: { place_id?: string; q?: string; limit?: number; cursor?: string } = {}) => {
@@ -446,18 +522,32 @@ export const api = {
       category_source?: string;
       ai_confidence?: number;
       ai_raw?: string;
+      /** 离线队列回放时用来认领在线批次里已创建的那一件 */
+      client_request_id?: string;
+      client_item_index?: number;
     }[];
     place_id: string;
     photo?: { uri: string; name: string; type: string };
+    /** 客户端幂等键：超时重试/切备用地址时服务端据此去重 */
+    request_id?: string;
   }) => {
     const form = new FormData();
     form.append('items', JSON.stringify(input.items));
     form.append('place_id', input.place_id);
+    // 没传就生成一个：request() 内部会跨主备地址重试同一个 FormData，
+    // 服务端看到同一个 request_id 就返回第一次建好的那批，而不是再建一遍。
+    const requestId =
+      input.request_id ?? `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    form.append('request_id', requestId);
     if (input.photo) {
       // React Native 的 FormData 需要这个形状的对象
       form.append('photo', input.photo as unknown as Blob);
     }
-    return request<{ items: Item[] }>('/api/items', { method: 'POST', form, timeout: 20000 });
+    return request<{ items: Item[]; replayed?: boolean }>('/api/items', {
+      method: 'POST',
+      form,
+      timeout: 20000,
+    });
   },
 
   updateItem: (id: string, patch: Partial<Pick<Item, 'name' | 'category' | 'note'>>) =>
@@ -476,14 +566,21 @@ export const api = {
 
   deleteItem: (id: string) => request<{ ok: boolean }>(`/api/items/${id}`, { method: 'DELETE' }),
 
-  moveItem: (id: string, toPlaceId: string, note?: string) =>
+  moveItem: (id: string, toPlaceId: string, note?: string, requestId?: string) =>
     request<{ event: unknown }>(`/api/items/${id}/move`, {
       method: 'POST',
-      body: { to_place_id: toPlaceId, note },
+      body: { to_place_id: toPlaceId, note, request_id: requestId },
     }),
 
-  itemEvent: (id: string, body: { type: string; to_person?: string; note?: string; due_at?: number }) =>
-    request<{ event?: unknown; lend_id?: number }>(`/api/items/${id}/event`, { method: 'POST', body }),
+  itemEvent: (
+    id: string,
+    body: { type: string; to_person?: string; note?: string; due_at?: number },
+    requestId?: string,
+  ) =>
+    request<{ event?: unknown; lend_id?: number }>(`/api/items/${id}/event`, {
+      method: 'POST',
+      body: { ...body, request_id: requestId },
+    }),
 
   openLends: () =>
     request<{
@@ -550,6 +647,8 @@ export const api = {
       cursor: number;
       has_more: boolean;
       server_time: number;
+      /** 服务端变更日志已裁剪到客户端游标之后，必须丢弃旧缓存全量重建 */
+      needs_full_sync?: boolean;
       changes: { id: number; entity: string; entity_id: string; op: string; at: number }[];
       items: Item[];
       places: unknown[];
@@ -593,7 +692,8 @@ export const api = {
     }>(`/api/stale-items?days=${days}&limit=${limit}`),
 
   /* ── 导出 ── */
-  exportUrl: (format: 'csv' | 'json' = 'csv') => `${format}`,
+  // 导出页自己拼 `${base}/api/export?format=...`：它需要跟当前主/备地址一致，
+  // 不能在这里缓存一个固定域名（之前这里返回过 "csv"/"json"，是个死代码坑）。
 
   /* ── 输入建议 ── */
   suggest: (q: string) =>
@@ -628,11 +728,41 @@ export const api = {
  * 必须和 request() 用同一套主备记忆：图片是 <Image> 直接加载的裸 URL，
  * 走不到 request() 的自动切换。之前这里写死 primary || fallback，
  * 一旦主地址不通、文字请求已切到备用地址，所有图片都会裂图。
+ *
+ * 缓存键必须含 base：只按 filename 缓存的话，切到备用地址后仍命中
+ * 旧 base 拼出的 URL（此时主地址不通）→ 永久裂图。这里把 base 纳入键，
+ * 地址一变自然 miss 重算。条目数设上限，避免长列表浏览无限增长。
  */
+const photoUrlCache = new Map<string, string>();
+const PHOTO_URL_CACHE_MAX = 500;
+
 export async function photoUrl(filename: string | null): Promise<string | null> {
   if (!filename) return null;
-  const bases = await currentBases(); // 内部已按 PREFERRED_KEY 排好优先顺序
-  const base = bases[0];
-  if (!base) return null;
-  return `${base}/photos/${encodeURIComponent(filename)}`;
+  try {
+    const bases = await currentBases(); // 内部已按 PREFERRED_KEY 排好优先顺序
+    const base = bases[0];
+    if (!base) return null;
+    const key = `${base}|${filename}`;
+    const hit = photoUrlCache.get(key);
+    if (hit) return hit;
+    const url = `${base}/photos/${encodeURIComponent(filename)}`;
+    if (photoUrlCache.size >= PHOTO_URL_CACHE_MAX) {
+      // 简单的 FIFO 淘汰：删最早插入的一条
+      const oldest = photoUrlCache.keys().next().value;
+      if (oldest) photoUrlCache.delete(oldest);
+    }
+    photoUrlCache.set(key, url);
+    return url;
+  } catch {
+    // 还没配服务器地址（首次启动/退出后）或配置读取失败时，
+    // 之前这里会抛出 Promise rejection；调用方都是 `photoUrl(...).then(...)`，
+    // 没有 catch，最终变成满屏 UnhandledPromiseRejection。
+    // 图片 URL 拼不出来就退回占位图，不该影响页面本身。
+    return null;
+  }
+}
+
+/** 账号切换/退出时清掉图片 URL 缓存，避免串号后残留旧会话拼出的地址 */
+export function clearPhotoUrlCache(): void {
+  photoUrlCache.clear();
 }

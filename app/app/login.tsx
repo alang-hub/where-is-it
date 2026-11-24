@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -40,6 +40,10 @@ export default function LoginScreen() {
   const [initialized, setInitialized] = useState(true);
   /** 注册已有系统时需要邀请码 */
   const [code, setCode] = useState('');
+  /** authStatus 探测代号：只接受最新一次结果 */
+  const authStatusGen = useRef(0);
+  /** 登录/注册提交的同步锁：setBusy 是异步 state，连点两下会发两次请求 */
+  const loginLock = useRef(false);
 
   /**
    * 首次进入就读一次服务器配置。
@@ -62,19 +66,27 @@ export default function LoginScreen() {
   /**
    * 探一下系统有没有账号。
    * 没账号 → 直接切到注册模式（否则用户会到处找「注册」按钮却找不到）
+   *
+   * 只在配置读完后探一次。之前依赖 primary，用户在地址框逐字输入时
+   * 每敲一个字符就发一次 authStatus()——而 authStatus 用的是**已保存的**
+   * 配置，不是正在输入的 primary，所以这些请求全是打向旧地址的冗余请求，
+   * 且无代号，旧响应可能最后覆盖 mode/initialized。新地址在登录/注册时才
+   * 由 setServerConfig 保存，那时自然会用新地址。
    */
   useEffect(() => {
     if (!serverLoaded) return;
+    const gen = ++authStatusGen.current;
     (async () => {
       try {
         const st = await api.authStatus();
+        if (gen !== authStatusGen.current) return;
         setInitialized(st.initialized);
         if (!st.initialized) setMode('register');
       } catch {
         // 探不到（地址还没填对）就保持登录模式，让用户先解决地址问题
       }
     })();
-  }, [serverLoaded, primary]);
+  }, [serverLoaded]);
 
   async function openServerPanel() {
     if (!serverLoaded) {
@@ -87,6 +99,16 @@ export default function LoginScreen() {
   }
 
   async function doLogin() {
+    if (loginLock.current) return;
+    loginLock.current = true;
+    try {
+      await doLoginInner();
+    } finally {
+      loginLock.current = false;
+    }
+  }
+
+  async function doLoginInner() {
     setError(null);
     if (!name.trim() || !pin.trim()) {
       setError('名字和密码都要填');
@@ -107,9 +129,29 @@ export default function LoginScreen() {
       setError('密码至少 6 位');
       return;
     }
-    if (mode === 'register' && initialized && !code.trim()) {
-      setError('请填写邀请码，问家里第一个注册的人要');
-      return;
+    if (mode === 'register') {
+      /**
+       * 第一次装 App 时，authStatus 是在“服务器地址还没填”的时候探的，
+       * 必然失败，initialized 会停在默认 true。用户填完地址、选注册，
+       * 这里就会误以为系统里已经有账号、强制要邀请码——第一个用户被卡死，
+       * 而服务端其实允许第一人直接注册。
+       *
+       * 保存完地址后用新地址重新探一次；探不到时不要拦，交给注册接口
+       * 用它自己的错误信息判断，至少不会把首装用户挡在门外。
+       */
+      let needsCode = initialized;
+      try {
+        const st = await api.authStatus();
+        needsCode = st.initialized;
+        setInitialized(st.initialized);
+        if (!st.initialized) setMode('register');
+      } catch {
+        needsCode = false;
+      }
+      if (needsCode && !code.trim()) {
+        setError('请填写邀请码，问家里第一个注册的人要');
+        return;
+      }
     }
 
     setBusy(true);

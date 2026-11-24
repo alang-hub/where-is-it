@@ -17,6 +17,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { theme, palette } from './src/theme';
 import { api, photoUrl, type Item, type ChatTurn } from './src/api';
+import { searchCached } from './src/offline';
 import { useSpeech } from './src/speech';
 import { TabBar } from './src/components/TabBar';
 
@@ -84,6 +85,15 @@ export default function ChatScreen() {
    * 它回来时用函数式 setMessages(ms => [...ms, 旧答案]) 又把答案塞回刚清空的对话。
    */
   const genRef = useRef(0);
+  /**
+   * 同步发送锁：busy 是 state，同一渲染批次里连续两次 send（键盘连按回车、
+   * 连续两个语音 final 事件）时，两个闭包都看到 busy=false 而重复发出请求。
+   * ref 是同步的，第一次 send 立刻上锁，第二次当场被挡。
+   *
+   * 存的是本次请求的 token，而不是简单 boolean：点「新对话」时旧请求还在路上，
+   * 如果只是把锁置回 false，旧请求结束时又会无条件把新请求的锁清掉。
+   */
+  const inFlightRef = useRef<string | null>(null);
 
   /** 语音：问句也能说，不用打字 */
   const speech = useSpeech({
@@ -117,7 +127,9 @@ export default function ChatScreen() {
 
   async function send(raw?: string) {
     const q = (raw ?? input).trim();
-    if (!q || busy) return;
+    if (!q || busy || inFlightRef.current !== null) return;
+    const requestToken = `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    inFlightRef.current = requestToken;
 
     setInput('');
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -125,7 +137,9 @@ export default function ChatScreen() {
     const myGen = genRef.current;
     const userMsg: Message = { id: nextId(), role: 'user', text: q };
     const history: ChatTurn[] = messages
-      .filter((m) => m.id !== 'greeting')
+      // 降级/兜底回复（「AI 连不上，先按名字找了 N 件」）不是模型说的话，
+      // 喂回 history 会误导模型、污染上下文；只保留真实问答。
+      .filter((m) => m.id !== 'greeting' && !m.degraded)
       .map((m) => ({ role: m.role, content: m.text }));
 
     setMessages((ms) => [...ms, userMsg]);
@@ -155,15 +169,17 @@ export default function ChatScreen() {
       */
       let fallbackText = e instanceof Error ? e.message : '没能连上服务器';
       let fallbackItems: Item[] = [];
+      let localItems: Item[] = [];
       try {
-        const local = await api.items({ q, limit: 20 });
-        fallbackItems = local.items;
-        fallbackText = local.items.length
-          ? `AI 现在连不上，先按名字帮你找了 ${local.items.length} 件：`
-          : 'AI 现在连不上，按名字也没找到。等会儿再试，或者换个叫法。';
+        localItems = (await api.items({ q, limit: 20 })).items;
       } catch {
-        /* 本地也失败就保持原始错误信息 */
+        // 在线接口也断了（真正离线）：用本地缓存再兜一层
+        localItems = await searchCached(q, 20);
       }
+      fallbackItems = localItems;
+      fallbackText = localItems.length
+        ? `AI 现在连不上，先按名字帮你找了 ${localItems.length} 件：`
+        : 'AI 现在连不上，按名字也没找到。等会儿再试，或者换个叫法。';
 
       // 降级搜索期间也可能点了「新对话」，同样丢弃旧结果
       if (myGen !== genRef.current) return;
@@ -178,6 +194,9 @@ export default function ChatScreen() {
         },
       ]);
     } finally {
+      // 发送锁只由持有它的这次请求释放。点过「新对话」后旧请求回来时，
+      // 锁可能已经归新请求所有，不能被旧请求顺手清掉。
+      if (inFlightRef.current === requestToken) inFlightRef.current = null;
       // 只让「当前这一代」请求解除忙碌；旧请求回来不能把新对话的 busy 关掉
       if (myGen === genRef.current) setBusy(false);
     }
@@ -186,6 +205,9 @@ export default function ChatScreen() {
   function resetChat() {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     genRef.current += 1; // 作废在途请求
+    // 新对话必须能立刻发问，不能被上一个对话的在途请求锁住。
+    // 旧请求的 finally 会因为 token 不匹配而跳过释放，不会误清新请求的锁。
+    inFlightRef.current = null;
     setMessages([GREETING]);
     setInput('');
     setBusy(false);
@@ -388,9 +410,9 @@ function Bubble({
 
           {msg.degraded ? (
             <Text style={{ fontSize: 10, color: p.textFaint, marginTop: 8 }}>
-              {msg.matched === 0
-                ? 'AI 暂时不可用，这是按关键词检索的结果'
-                : 'AI 暂时不可用，这是直接查记录得到的答案'}
+              {items.length === 0
+                ? 'AI 暂时不可用，按关键词也没找到记录'
+                : 'AI 暂时不可用，这是直接查记录得到的结果'}
             </Text>
           ) : null}
         </View>

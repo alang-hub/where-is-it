@@ -14,7 +14,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { theme, palette } from './src/theme';
 import { PrimaryButton, GhostButton, SectionTitle } from './src/components/ui';
-import { api, getServerConfig } from './src/api';
+import { api, getServerConfig, notifyUnauthorized } from './src/api';
 
 /**
  * 导出页
@@ -33,18 +33,48 @@ export default function ExportScreen() {
   async function openExport(format: 'csv' | 'json') {
     setBusy(true);
     try {
-      const { primary, fallback } = await getServerConfig();
-      const base = primary || fallback;
-      if (!base) throw new Error('还没设置服务器地址');
-
-      // 导出接口要认证，所以带 token 用 fetch 取，再交给浏览器打开
+      // 导出接口要认证。和其它请求一样主/备都试：只打主地址的话，
+      // 人在外面（主地址只在内网可达）导出会直接失败，而其实备用地址是通的。
       const { getToken } = await import('./src/api');
       const token = await getToken();
-      const url = `${base}/api/export?format=${format}`;
+      const { primary, fallback } = await getServerConfig();
+      const bases = [primary, fallback].filter(Boolean);
+      if (!bases.length) throw new Error('还没设置服务器地址');
+
+      let res: Response | null = null;
+      let lastError = '连不上服务器';
+      for (const base of bases) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 20_000);
+        try {
+          const r = await fetch(`${base}/api/export?format=${format}`, {
+            headers: { authorization: `Bearer ${token}` },
+            signal: ctrl.signal,
+          });
+          if (r.ok) {
+            res = r;
+            break;
+          }
+          // 导出是裸 fetch，绕过了 request() 的全局 401 处理。
+          // token 失效时这里必须复用它，不能只弹一句「导出失败（401）」把用户留在原地。
+          if (r.status === 401) {
+            notifyUnauthorized();
+            // 用 4xx 前缀让下面的 catch 直接抛出，不再拿失效 token 去试备用地址
+            throw new Error('导出失败（401，登录已失效）');
+          }
+          // 4xx 是业务拒绝（没权限/参数错），换地址也没用，直接报
+          if (r.status < 500) throw new Error(`导出失败（${r.status}）`);
+          lastError = `导出失败（${r.status}）`;
+        } catch (e) {
+          if (e instanceof Error && e.message.startsWith('导出失败（4')) throw e;
+          lastError = e instanceof Error ? e.message : '连不上服务器';
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (!res) throw new Error(lastError);
 
       if (format === 'json') {
-        const res = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
-        if (!res.ok) throw new Error(`导出失败（${res.status}）`);
         const data = await res.json();
         setPreview(JSON.stringify(data, null, 2).slice(0, 1200));
         await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -53,13 +83,11 @@ export default function ExportScreen() {
 
       // CSV 同样要带 token 用 fetch 取。之前用 Linking.openURL 裸地址，
       // 系统浏览器 GET 带不上 Authorization header → 必然拿到 401 的 JSON，
-      // 用户存的"CSV"其实是一行错误提示。
-      const res = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
-      if (!res.ok) throw new Error(`导出失败（${res.status}）`);
+      // 用户存的 "CSV" 其实是一行错误提示。
       const csv = await res.text();
       if (!csv.trim()) throw new Error('导出内容是空的');
 
-      // 通过系统分享面板交给用户：iOS 上可选"存储到文件"另存为 .csv，
+      // 通过系统分享面板交给用户：iOS 上可选「存储到文件」另存为 .csv，
       // 再交给 Excel/Numbers 打开。Share 是 RN 内置，无需额外原生依赖。
       const { Share } = await import('react-native');
       const stamp = new Date().toISOString().slice(0, 10);

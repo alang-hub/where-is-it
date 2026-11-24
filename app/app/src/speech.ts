@@ -61,6 +61,26 @@ export function useSpeech(opts: UseSpeechOptions = {}) {
   const onResultRef = useRef(onResult);
   onResultRef.current = onResult;
 
+  // 权限请求是异步的：从点击到收到 start 事件之间 listening 还是 false，
+  // 调用方按 listening 判断会连点触发多次 start()。用 ref 在这里挡住。
+  const startingRef = useRef(false);
+
+  // 最新一段临时识别结果。continuous=true 时用户说完最后一句立刻点停，
+  // 这句往往还是 partial（没收到 final 事件）就被 end/stop 清掉了——
+  // add-text 里最后一件物品、chat 里最后一个问题就此丢失。
+  // 用 ref（而非 state）才能在 end/stop 的同步回调里拿到最新值。
+  const partialRef = useRef('');
+  const flushedRef = useRef(false);
+
+  /** 把还没 final 的最后一句当作一次最终结果交出去，只交一次 */
+  const flushPartial = useCallback(() => {
+    if (flushedRef.current) return;
+    flushedRef.current = true;
+    const text = partialRef.current.trim();
+    partialRef.current = '';
+    if (text) onResultRef.current?.(text);
+  }, []);
+
   // 检查设备是否支持（异步，不阻塞渲染）
   useEffect(() => {
     if (WEB) {
@@ -80,10 +100,13 @@ export function useSpeech(opts: UseSpeechOptions = {}) {
   /* ── 事件 ── */
 
   useSpeechRecognitionEvent('start', () => {
+    flushedRef.current = false;
     setState((s) => ({ ...s, listening: true, error: null }));
   });
 
   useSpeechRecognitionEvent('end', () => {
+    // 结束前把最后一句 partial 交出去，否则用户说完立刻停会丢最后一件
+    flushPartial();
     setState((s) => ({ ...s, listening: false, partial: '' }));
   });
 
@@ -92,6 +115,7 @@ export function useSpeech(opts: UseSpeechOptions = {}) {
     if (!text) return;
 
     if (event.isFinal) {
+      partialRef.current = '';
       setState((s) => ({
         ...s,
         transcript: appendMode ? `${s.transcript}${text}` : text,
@@ -100,6 +124,7 @@ export function useSpeech(opts: UseSpeechOptions = {}) {
       // 每句完整的话立即回调，让调用方可以逐行加条目
       onResultRef.current?.(text);
     } else {
+      partialRef.current = text;
       setState((s) => ({ ...s, partial: text }));
     }
   });
@@ -122,6 +147,10 @@ export function useSpeech(opts: UseSpeechOptions = {}) {
   /* ── 控制 ── */
 
   const start = useCallback(async () => {
+    // 防连点：权限请求期间 listening 尚未变 true，只靠调用方的
+    // `if (listening) stop() else start()` 挡不住第二次点击。
+    if (startingRef.current) return;
+    startingRef.current = true;
     setState((s) => ({ ...s, error: null, requesting: true }));
 
     try {
@@ -152,20 +181,36 @@ export function useSpeech(opts: UseSpeechOptions = {}) {
         requesting: false,
         error: e instanceof Error ? e.message : '语音启动失败',
       }));
+    } finally {
+      // 权限流程结束，允许下一次启动；真正的 listening 状态由 start/end 事件维护
+      startingRef.current = false;
     }
   }, [lang]);
 
   const stop = useCallback(() => {
+    // 同步 flush 最后一句：end 事件在某些平台/卸载时未必能回调到这里。
+    // flushedRef 保证 end 之后再来/或 stop 触发 end 都不会重复提交。
+    flushPartial();
     try {
       ExpoSpeechRecognitionModule.stop();
     } catch {
       /* 已经停了 */
     }
     setState((s) => ({ ...s, listening: false, partial: '' }));
-  }, []);
+  }, [flushPartial]);
 
   const reset = useCallback(() => {
-    setState({ listening: false, transcript: '', partial: '', error: null, available: true, requesting: false });
+    // available 由设备/权限探测决定，reset 只清一次听写的文本状态。
+    // 之前无条件设回 true，权限被拒后调一次 reset 麦克风按钮又亮起来，
+    // 用户点下去只会再撞一次「没有麦克风权限」。
+    setState((s) => ({
+      listening: false,
+      transcript: '',
+      partial: '',
+      error: null,
+      available: s.available,
+      requesting: false,
+    }));
   }, []);
 
   // 卸载时停掉识别：用户在听写中按返回键切页，语音还会在后台继续，

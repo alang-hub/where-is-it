@@ -60,3 +60,27 @@ export function trimmedOr(value: unknown, fallback = ''): string {
   const s = trimmed(value);
   return s ? s : fallback;
 }
+
+/**
+ * 读 JSON 请求体，且保证拿到的是一个普通对象。
+ *
+ * `await c.req.json().catch(() => ({}))` 只挡「不是合法 JSON」。
+ * 合法但类型不对的 JSON 会原样穿过去：
+ *   - `null`        → body.q 直接 TypeError → 全局 onError 500
+ *   - `[]` / `"x"`  → 后续字段访问行为各异，大多也是 500
+ * 这些都属于「客户端发错了」，应该是 400，而不是让服务端看起来挂了。
+ *
+ * 非法 JSON、null、数组、标量统一返回空对象，交给各路由原有的
+ * 「请填写…」400 分支处理。
+ */
+export async function readJsonObject(
+  req: { json: () => Promise<unknown> },
+): Promise<Record<string, unknown>> {
+  try {
+    const value = await req.json();
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+    return value as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}

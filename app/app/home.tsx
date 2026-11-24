@@ -76,16 +76,20 @@ export default function HomeScreen() {
       setSuggestions(null);
       return;
     }
+    // 输入框变化后，旧请求可能还在路上：它回来时不能再把
+    // 上一次关键词的候选显示在当前输入下（看着像搜错了）。
+    let alive = true;
     if (suggestTimer.current) clearTimeout(suggestTimer.current);
     suggestTimer.current = setTimeout(async () => {
       try {
         const r = await api.suggest(text);
-        setSuggestions(r);
+        if (alive) setSuggestions(r);
       } catch {
-        setSuggestions(null);
+        if (alive) setSuggestions(null);
       }
     }, 300);
     return () => {
+      alive = false;
       if (suggestTimer.current) clearTimeout(suggestTimer.current);
     };
   }, [q]);
@@ -138,8 +142,19 @@ export default function HomeScreen() {
 
   async function onRefresh() {
     setRefreshing(true);
-    await sync();
-    await load();
+    try {
+      await sync();
+      await load();
+    } catch (e) {
+      // sync() 期间可能 401 跳登录、或网络彻底不通。
+      // 不能让它变成未处理的 Promise 异常，也不该把用户困在刷新态。
+      if (e instanceof Error && e.message) setError(e.message);
+    } finally {
+      // refreshing 必须在自己的 finally 里清，不能依赖 load() 内的代号判断：
+      // 下拉刷新期间切走再切回，useFocusEffect 会触发新的 load() 让 genRef 递增，
+      // 旧 load() 的 finally 被跳过，RefreshControl 就永远转圈。
+      setRefreshing(false);
+    }
   }
 
   async function loadMore() {
@@ -188,8 +203,8 @@ export default function HomeScreen() {
     setQ('');
   }
 
-  // 首页只展示顶层位置（房间/家），深入靠点击
-  const topPlaces = tree.flatMap((node) => [node, ...node.children.slice(0, 0)]).slice(0, 8);
+  // 首页只展示顶层位置（家/房间），深入靠点击
+  const topPlaces = tree.slice(0, 8);
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: p.bg }} edges={['top']}>
@@ -322,7 +337,14 @@ export default function HomeScreen() {
 
         {/* 离线/待同步状态：正常时不占位置 */}
         <View style={{ paddingHorizontal: 20, marginTop: 10 }}>
-          <SyncBar dark={dark} onRetry={() => { sync().then(() => load()); }} />
+          <SyncBar
+            dark={dark}
+            onRetry={() => {
+              sync()
+                .then(() => load())
+                .catch((e) => setError(e instanceof Error ? e.message : '同步没成功，稍后再试'));
+            }}
+          />
         </View>
 
         {error ? (

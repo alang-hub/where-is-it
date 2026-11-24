@@ -17,7 +17,7 @@ import {
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImageManipulator from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { theme, palette } from './src/theme';
@@ -60,6 +60,18 @@ export default function ScanScreen() {
   const dark = useColorScheme() === 'dark';
   const p = palette(dark);
   const router = useRouter();
+  const { place_id: placeParam } = useLocalSearchParams<{ place_id?: string }>();
+  /**
+   * 从某个位置页点「拍照」进来时，必须落在这个位置。
+   *
+   * 之前位置页只 push('/scan')，扫码页按「上次用的位置」兜底，
+   * 于是从「第三层抽屉」进去拍的东西，可能被默默存进昨天的卧室——
+   * 这是最不能接受的数据错误。现在路由参数优先；只有参数缺失/失效时
+   * 才退回上次位置。用一个 ref 保证只应用一次，用户进来后手动改位置
+   * 不会被这个参数再拽回去。
+   */
+  const requestedPlaceId = typeof placeParam === 'string' && placeParam ? placeParam : null;
+  const placeParamApplied = useRef(false);
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView>(null);
 
@@ -88,6 +100,10 @@ export default function ScanScreen() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [flash, setFlash] = useState(false);
+  /** 快门/相册的同步锁：setBusy 是异步 state，连点两下会在同一渲染批次里都放行 */
+  const captureLock = useRef(false);
+  /** 提交锁：同上，入库按钮连点会让同一批草稿提交两次 */
+  const submitLock = useRef(false);
 
   const slide = useRef(new Animated.Value(SCREEN_H)).current;
 
@@ -95,6 +111,11 @@ export default function ScanScreen() {
   useEffect(() => {
     refreshPlaces();
   }, []);
+
+  // 同一个扫码页被再次 push 到另一个位置时，允许新的 place_id 再生效一次。
+  useEffect(() => {
+    placeParamApplied.current = false;
+  }, [requestedPlaceId]);
 
   /**
    * 默认位置：优先用「上次入库用过的位置」。
@@ -105,7 +126,21 @@ export default function ScanScreen() {
    * 会导致东西被默默放进错误的盒子里——这是很严重的数据错误来源。
    */
   useEffect(() => {
-    if (placeId || flat.length === 0) return;
+    if (flat.length === 0) return;
+
+    // 路由参数只应用一次；失效/被删的位置不阻塞后面的「上次位置」兜底。
+    if (requestedPlaceId && !placeParamApplied.current) {
+      placeParamApplied.current = true;
+      if (flat.some((f) => f.id === requestedPlaceId)) {
+        setPlace(requestedPlaceId);
+        return;
+      }
+    }
+
+    // 草稿 store 里的 placeId 可能是上次会话留下的，那个位置可能已经被删了。
+    // 之前只判断 `if (placeId) return`，会一直卡在一个不存在的位置：
+    // 页面显示「选位置」，入库却请求到一个 404 的 place_id。
+    if (placeId && flat.some((f) => f.id === placeId)) return;
 
     let cancelled = false;
     (async () => {
@@ -125,7 +160,7 @@ export default function ScanScreen() {
     return () => {
       cancelled = true;
     };
-  }, [flat, placeId]);
+  }, [flat, placeId, requestedPlaceId, setPlace]);
 
   // 用户选了位置就记住，下次直接用
   useEffect(() => {
@@ -150,23 +185,28 @@ export default function ScanScreen() {
   }, [slide]);
 
   async function takePicture() {
-    if (!cameraRef.current) return;
+    if (captureLock.current || !cameraRef.current) return;
+    captureLock.current = true;
     setErr(null);
-    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    setFlash(true);
-    setTimeout(() => setFlash(false), 120);
-
     try {
+      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      setFlash(true);
+      setTimeout(() => setFlash(false), 120);
+
       const shot = await cameraRef.current.takePictureAsync({ quality: 0.85 });
       if (!shot) return;
 
       const file = await shrink(shot.uri);
 
       openSheet();
-      await startRecognition(file, aiEnabled);
+      // 不 await 识别：用户可以马上开始手填，也可以继续拍下一格。
+      // stop 由 recognizeGen 保证旧结果不会盖掉新照片。
+      void startRecognition(file, aiEnabled);
     } catch (e) {
       setErr(e instanceof Error ? e.message : '拍照失败');
       closeSheet();
+    } finally {
+      captureLock.current = false;
     }
   }
 
@@ -177,6 +217,8 @@ export default function ScanScreen() {
    * 相册里往往正好有当初拍的照片。
    */
   async function pickFromLibrary() {
+    if (captureLock.current) return;
+    captureLock.current = true;
     setErr(null);
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -194,13 +236,25 @@ export default function ScanScreen() {
 
       const file = await shrink(result.assets[0].uri);
       openSheet();
-      await startRecognition(file, aiEnabled);
+      void startRecognition(file, aiEnabled);
     } catch (e) {
       setErr(e instanceof Error ? e.message : '选照片失败');
+    } finally {
+      captureLock.current = false;
     }
   }
 
   async function doSubmit() {
+    if (submitLock.current) return;
+    // 草稿里的位置可能在上次会话之后被家人删了。入库前按当前位置树再验一次，
+    // 否则会一直拿着一个 404 的 place_id 提交，用户只看到一句「入库失败」。
+    if (!placeId || !flat.some((f) => f.id === placeId)) {
+      Alert.alert('位置已失效', '这个位置可能被删掉了，请重新选一个再入库。');
+      setPlacePickerOpen(true);
+      return;
+    }
+
+    submitLock.current = true;
     setErr(null);
     setBusy(true);
     try {
@@ -223,7 +277,9 @@ export default function ScanScreen() {
         } else {
           await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         }
-        router.push('/home');
+        // 关掉扫码页，回到进来时的首页/位置页；push 一个 /home 会在栈里
+        // 叠出第二个首页，用户再按返回又回到已经清空的相机页。
+        router.back();
         return;
       }
 
@@ -232,13 +288,14 @@ export default function ScanScreen() {
       if (created.length === 1) {
         router.push(`/item/${created[0]!.id}`);
       } else {
-        // 一批多件：回首页看刚进去的那些，比跳到一个空搜索页有用
-        router.push('/home');
+        // 一批多件：回到进来的首页/位置页，那里会立刻显示刚入库的东西。
+        router.back();
       }
     } catch (e) {
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
       setErr(e instanceof Error ? e.message : '入库失败');
     } finally {
+      submitLock.current = false;
       setBusy(false);
     }
   }
@@ -268,9 +325,21 @@ export default function ScanScreen() {
           需要相机权限
         </Text>
         <Text style={{ fontSize: 14, color: p.textMuted, textAlign: 'center', marginTop: 8, lineHeight: 21 }}>
-          拍照入库是这个应用的核心。没有相机权限就没法用。
+          没有相机权限也能用：先改用打字录入，或者去授权后再拍照。
         </Text>
         <PrimaryButton label="去授权" onPress={requestPermission} dark={dark} style={{ marginTop: 24, paddingHorizontal: 40 }} />
+        <GhostButton
+          label="改用打字录入"
+          onPress={() =>
+            router.replace(
+              placeId && currentPlace
+                ? { pathname: '/add-text', params: { place_id: placeId } }
+                : '/add-text',
+            )
+          }
+          dark={dark}
+          style={{ marginTop: 12 }}
+        />
         <GhostButton label="返回" onPress={() => router.back()} dark={dark} style={{ marginTop: 12 }} />
       </SafeAreaView>
     );

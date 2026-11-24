@@ -1,5 +1,5 @@
 import type { DB } from '../db/index.ts';
-import { recordChange } from '../db/index.ts';
+import { recordChange, withBatchedAskInvalidation } from '../db/index.ts';
 import { newId, now } from '../lib/id.ts';
 import { tokenizeForFts } from './fts.ts';
 import {
@@ -180,6 +180,23 @@ export interface CreateItemInput {
   ai_raw?: string | null;
   ai_model?: string | null;
   created_by?: number | null;
+  /** 客户端操作时间；离线补发时用它还原入库时间，在线请求不传则取 now() */
+  at?: number;
+}
+
+/**
+ * 客户端事件时间归一化
+ *
+ * 离线补发带的是「操作发生时」的时间戳，不能直接信：
+ *  - 字符串/NaN 会让 item_current 排序变成垃圾
+ *  - 设备时钟走到未来会永久压住之后所有事件
+ *
+ * 合法值夹到 [1, fallback]，非法值回落到 fallback（服务端当前时间）。
+ * 这里只负责时间本身，冲突丢弃由 /sync/push 在业务层判断。
+ */
+export function coerceEventAt(raw: unknown, fallback: number = now()): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return fallback;
+  return Math.min(Math.trunc(raw), fallback);
 }
 
 /** 名称长度上限：够用又不至于撑爆 UI 和索引 */
@@ -226,12 +243,93 @@ export function validateNote(note: unknown): string | null {
   return note;
 }
 
+/**
+ * 分类校验：和 name/note 一样，category 也来自 JSON 请求体，可能是对象/数组/数字。
+ *
+ * 之前 createItem 把 input.category 原样塞进 SQL，传 `{"category":{}}` 时
+ * node:sqlite 绑定对象参数抛 TypeError → 500「服务器内部错误」；
+ * updateItem 传数组则是 "Unknown named parameter '0'"。
+ * 这是最后一道防线，必须自己挡住类型问题，不能靠上游的 `as string` 断言。
+ *
+ * 不强制 CATEGORIES 白名单：历史库里可能有自定义分类，硬卡白名单会让
+ * 老数据改不动。只保证「是字符串、长度合理」，脏类型一律 400。
+ */
+export function validateCategory(raw: unknown): string {
+  if (raw === undefined || raw === null) return '其他';
+  if (typeof raw !== 'string') throw new HttpError(400, '分类必须是文字');
+  const t = raw.trim();
+  if (!t) return '其他';
+  if (t.length > 40) throw new HttpError(400, '分类太长了（最多 40 字）');
+  return t;
+}
+
+/**
+ * 照片文件名字段校验
+ *
+ * photo / thumb 只应该收到服务端自己生成的文件名（内容哈希 + 扩展名）。
+ * JSON 请求体里传对象/数字会直接绑进 SQL，node:sqlite 抛 TypeError → 500；
+ * 传 ../xxx 这种路径虽然静态接口只接受单层文件名，但也没有理由把它存进库。
+ */
+export function validatePhotoRef(raw: unknown, label = '照片'): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') throw new HttpError(400, `${label}字段必须是文字`);
+  const t = raw.trim();
+  if (!t) return null;
+  if (t.length > 200) throw new HttpError(400, `${label}文件名太长了`);
+  if (/[\\/]/.test(t) || t === '.' || t === '..') {
+    throw new HttpError(400, `${label}文件名不合法`);
+  }
+  return t;
+}
+
+/** 名称/分类来源：只允许这三个值，脏值一律 400 */
+export function validateSource(raw: unknown): Source {
+  if (raw === undefined || raw === null) return 'manual';
+  if (raw === 'ai' || raw === 'manual' || raw === 'ai_edited') return raw;
+  throw new HttpError(400, '来源字段不合法');
+}
+
+/** AI 置信度：0..1 的有限数字，超出范围夹到边界，脏类型 400 */
+export function validateConfidence(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    throw new HttpError(400, 'AI 置信度必须是数字');
+  }
+  return Math.max(0, Math.min(1, raw));
+}
+
+/** AI 原始结果：客户端应以 JSON 字符串提交，对象/数组一律 400 */
+export function validateAiRaw(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') throw new HttpError(400, 'AI 原始结果必须是 JSON 字符串');
+  if (raw.length > 2000) throw new HttpError(400, 'AI 原始结果太长了');
+  return raw;
+}
+
 /** 新建物品并写入首条 place 事件 */
 export function createItem(db: DB, input: CreateItemInput): ItemWithLocation {
   const name = validateName(input.name, '物品名称');
+  const category = validateCategory(input.category);
+  // 这些字段同样来自 JSON，不能假设客户端守规矩。
+  // 之前 note / photo / thumb / ai_* 直接塞进 SQL：对象或数组会 TypeError → 500。
+  const note = validateNote(input.note);
+  const photo = validatePhotoRef(input.photo, '物品照片');
+  const thumb = validatePhotoRef(input.thumb, '缩略图');
+  const nameSource = validateSource(input.name_source);
+  const categorySource = validateSource(input.category_source);
+  const confidence = validateConfidence(input.ai_confidence);
+  const aiRaw = validateAiRaw(input.ai_raw);
+  const aiModel = input.ai_model ?? null;
+  if (aiModel !== null && typeof aiModel !== 'string') {
+    throw new HttpError(400, 'AI 模型名不合法');
+  }
+  const placeId = input.place_id ?? null;
+  if (placeId !== null && typeof placeId !== 'string') {
+    throw new HttpError(400, '存放位置参数不合法');
+  }
 
-  if (input.place_id) {
-    const place = db.prepare('SELECT id, archived_at FROM places WHERE id = ?').get(input.place_id) as
+  if (placeId) {
+    const place = db.prepare('SELECT id, archived_at FROM places WHERE id = ?').get(placeId) as
       | { id: string; archived_at: number | null }
       | undefined;
     if (!place) throw new HttpError(404, '存放位置不存在');
@@ -242,7 +340,10 @@ export function createItem(db: DB, input: CreateItemInput): ItemWithLocation {
   }
 
   const id = newId('it');
-  const ts = now();
+  const serverNow = now();
+  // 离线补发时用客户端操作时间，让同一批「先创建、后移动」的事件顺序成立；
+  // changes 仍然用服务端时间，避免旧事件一写入就被 cleanup 当成过期日志删掉。
+  const ts = coerceEventAt(input.at, serverNow);
   db.prepare(
     `INSERT INTO items (
        id, name, category, note, photo, thumb,
@@ -252,37 +353,36 @@ export function createItem(db: DB, input: CreateItemInput): ItemWithLocation {
   ).run(
     id,
     name,
-    input.category ?? '其他',
-    input.note ?? null,
-    input.photo ?? null,
-    input.thumb ?? null,
-    input.name_source ?? 'manual',
-    input.category_source ?? 'manual',
-    input.ai_confidence ?? null,
-    input.ai_raw ?? null,
-    input.ai_model ?? null,
+    category,
+    note,
+    photo,
+    thumb,
+    nameSource,
+    categorySource,
+    confidence,
+    aiRaw,
+    aiModel,
     ts,
     input.created_by ?? null,
   );
 
-  if (input.place_id) {
+  if (placeId) {
     db.prepare(
       `INSERT INTO events (item_id, type, from_place, to_place, actor_id, at, note)
        VALUES (?, 'place', NULL, ?, ?, ?, NULL)`,
-    ).run(id, input.place_id, input.created_by ?? null, ts);
+    ).run(id, placeId, input.created_by ?? null, ts);
   }
 
-  recordChange(db, 'item', id, 'upsert', ts);
+  // changes 用服务端时间：即使 created_at 是离线补发的旧时间，
+  // 这条变更记录也不该一写进来就超过 cleanup 的 30 天保留期。
+  recordChange(db, 'item', id, 'upsert', serverNow);
   const item = db.prepare('SELECT * FROM items WHERE id = ?').get(id) as Item;
   upsertFts(db, { ...item });
 
   // 记录 AI 纠错样本：只有「AI 给过、人改过」才值得学
-  if (
-    (input.name_source === 'ai_edited' || input.category_source === 'ai_edited') &&
-    input.ai_raw
-  ) {
+  if ((nameSource === 'ai_edited' || categorySource === 'ai_edited') && aiRaw) {
     try {
-      const raw = JSON.parse(input.ai_raw) as { name?: string; category?: string };
+      const raw = JSON.parse(aiRaw) as { name?: string; category?: string };
       if (raw?.name || raw?.category) {
         db.prepare(
           `INSERT INTO corrections (ai_name, final_name, ai_category, final_category, place_id, created_at)
@@ -291,8 +391,8 @@ export function createItem(db: DB, input: CreateItemInput): ItemWithLocation {
           raw.name ?? null,
           name,
           raw.category ?? null,
-          input.category ?? '其他',
-          input.place_id ?? null,
+          category,
+          placeId,
           ts,
         );
       }
@@ -306,7 +406,17 @@ export function createItem(db: DB, input: CreateItemInput): ItemWithLocation {
 
 /** 批量新建（一次拍照识别出多件） */
 export function createItems(db: DB, items: CreateItemInput[], placeId: string | null): ItemWithLocation[] {
-  return items.map((it) => createItem(db, { ...it, place_id: it.place_id ?? placeId }));
+  /**
+   * 整批只清一次问答缓存。
+   *
+   * 一次识别 10 件、每件都走 recordChange 的话，原来会连着做 10 次
+   * `DELETE FROM ask_cache`。缓存里通常只有几条问答，但逐条扫描没必要；
+   * 而且 createItem 失败会让前面的记录保留——每件自己的 change 仍立即写入，
+   * 只是 DELETE 推迟到整批结束，不会丢同步记录。
+   */
+  return withBatchedAskInvalidation(db, () =>
+    items.map((it) => createItem(db, { ...it, place_id: it.place_id ?? placeId })),
+  );
 }
 
 export function updateItem(
@@ -331,9 +441,10 @@ export function updateItem(
     }
   }
   if (patch.category !== undefined) {
+    const category = validateCategory(patch.category);
     fields.push('category = ?');
-    vals.push(patch.category);
-    if (existing.category_source === 'ai' && patch.category !== existing.category) {
+    vals.push(category);
+    if (existing.category_source === 'ai' && category !== existing.category) {
       fields.push('category_source = ?');
       vals.push('ai_edited');
     }
@@ -344,11 +455,11 @@ export function updateItem(
   }
   if (patch.photo !== undefined) {
     fields.push('photo = ?');
-    vals.push(patch.photo);
+    vals.push(validatePhotoRef(patch.photo, '物品照片'));
   }
   if (patch.thumb !== undefined) {
     fields.push('thumb = ?');
-    vals.push(patch.thumb);
+    vals.push(validatePhotoRef(patch.thumb, '缩略图'));
   }
 
   if (fields.length > 0) {
@@ -414,7 +525,7 @@ export function appendEvent(
   db: DB,
   itemId: string,
   type: EventType,
-  opts: { to_place?: string | null; note?: string | null; actor_id?: number | null } = {},
+  opts: { to_place?: string | null; note?: string | null; actor_id?: number | null; at?: number } = {},
 ): Event {
   const item = db.prepare('SELECT * FROM items WHERE id = ? AND deleted_at IS NULL').get(itemId) as Item | undefined;
   if (!item) throw new HttpError(404, '物品不存在');
@@ -441,14 +552,33 @@ export function appendEvent(
     throw new HttpError(400, '这件东西已经标记丢弃了，先「找回来」再操作');
   }
 
-  if (opts.to_place) {
-    const place = db.prepare('SELECT id, archived_at FROM places WHERE id = ?').get(opts.to_place) as
+  /**
+   * 已标记丢失（lost）的东西只能 found（找回）或 discard（不找了，扔掉）。
+   * 之前不约束，导致一件「丢了」的东西还能被直接 return / lend / move，
+   * 状态机从 lost 静默跳到别的态，「丢失」这个信号就此消失。
+   * 想还回去得先 found 找回，这是符合直觉的流程。
+   */
+  const lostState = cur?.last_type === 'lost';
+  if (lostState && type !== 'found' && type !== 'discard') {
+    throw new HttpError(400, '这件东西已标记丢失，先「找回来」再操作');
+  }
+
+  // to_place 来自 JSON，可能是对象/数字；先归一化再查库，
+  // 否则 node:sqlite 绑定对象会 TypeError → 500。
+  const targetPlace = opts.to_place ?? null;
+  if (targetPlace !== null && typeof targetPlace !== 'string') {
+    throw new HttpError(400, '目标位置参数不合法');
+  }
+  const note = validateNote(opts.note);
+
+  if (targetPlace) {
+    const place = db.prepare('SELECT id, archived_at FROM places WHERE id = ?').get(targetPlace) as
       | { id: string; archived_at: number | null }
       | undefined;
     if (!place) throw new HttpError(404, '目标位置不存在');
     if (place.archived_at) throw new HttpError(400, '目标位置已经被删除了');
   }
-  if ((type === 'move' || type === 'place') && !opts.to_place) {
+  if ((type === 'move' || type === 'place') && !targetPlace) {
     throw new HttpError(400, '移动或入库必须指定目标位置');
   }
 
@@ -456,17 +586,19 @@ export function appendEvent(
   // 当前位置。之前非位置分支写的是 `opts.to_place ?? fromPlace`——客户端
   // 给借出事件透传了 to_place_id 就能偷偷改位置（家 → 卧室），违反注释约定。
   const changesLocation = type === 'move' || type === 'place';
-  const toPlace = changesLocation ? (opts.to_place ?? null) : fromPlace;
+  const toPlace = changesLocation ? targetPlace : fromPlace;
 
-  const ts = now();
+  const serverNow = now();
+  const ts = coerceEventAt(opts.at, serverNow);
   const res = db
     .prepare(
       `INSERT INTO events (item_id, type, from_place, to_place, actor_id, at, note)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(itemId, type, fromPlace, toPlace, opts.actor_id ?? null, ts, opts.note ?? null);
+    .run(itemId, type, fromPlace, toPlace, opts.actor_id ?? null, ts, note);
 
-  recordChange(db, 'item', itemId, 'upsert', ts);
+  // 变更日志用服务端时间，避免离线补发的旧事件被 cleanup 立刻裁掉。
+  recordChange(db, 'item', itemId, 'upsert', serverNow);
 
   /**
    * 丢弃时自动关掉仍在借出的记录。
@@ -482,7 +614,8 @@ export function appendEvent(
       .all(itemId) as { id: number }[];
     for (const l of open) {
       db.prepare('UPDATE lends SET returned_at = ? WHERE id = ?').run(ts, l.id);
-      recordChange(db, 'lend', String(l.id), 'upsert', ts);
+      // 同样用服务端时间，保证 lend 的增量变更能被客户端正常拉到。
+      recordChange(db, 'lend', String(l.id), 'upsert', serverNow);
     }
   }
 
@@ -494,15 +627,18 @@ export function getItemHistory(db: DB, itemId: string): (Event & { path_from: st
   const rows = db
     .prepare(
       `SELECT * FROM events
-       WHERE item_id = ? OR (derived_from_container IS NOT NULL AND item_id = ?)
+       WHERE item_id = ?
        ORDER BY at DESC, id DESC`,
     )
-    .all(itemId, itemId) as Event[];
+    .all(itemId) as Event[];
 
+  // 一条时间线里同一个位置会被反复解析（尤其是「家 › 客厅」这种固定前缀）。
+  // 请求内缓存一次，避免每条事件都跑一遍递归 CTE。
+  const cache: PlaceChainCache = new Map();
   return rows.map((e) => ({
     ...e,
-    path_from: e.from_place ? getPlaceChain(db, e.from_place).map((p) => p.name).join(' › ') : '',
-    path_to: e.to_place ? getPlaceChain(db, e.to_place).map((p) => p.name).join(' › ') : '',
+    path_from: e.from_place ? getPlaceChainCached(db, e.from_place, cache).map((p) => p.name).join(' › ') : '',
+    path_to: e.to_place ? getPlaceChainCached(db, e.to_place, cache).map((p) => p.name).join(' › ') : '',
     is_derived: e.derived_from_container !== null,
   }));
 }
@@ -512,7 +648,7 @@ export function getItemHistory(db: DB, itemId: string): (Event & { path_from: st
 export function lendItem(
   db: DB,
   itemId: string,
-  input: { to_person: string; due_at?: number | null; note?: string | null; actor_id?: number | null },
+  input: { to_person: string; due_at?: number | null; note?: string | null; actor_id?: number | null; at?: number },
 ): { event: Event; lend_id: number } {
   const item = db.prepare('SELECT * FROM items WHERE id = ? AND deleted_at IS NULL').get(itemId) as Item | undefined;
   if (!item) throw new HttpError(404, '物品不存在');
@@ -524,44 +660,79 @@ export function lendItem(
   if (state?.last_type === 'discard') {
     throw new HttpError(400, '这件东西已经标记丢弃了，不能借出');
   }
+  // 丢失的东西不能直接借出——否则 lends 表先插入、appendEvent 再被状态机拒绝，
+  // 会留下没有对应事件的孤儿借出记录。要在写 lends 之前就挡住。
+  if (state?.last_type === 'lost') {
+    throw new HttpError(400, '这件东西已标记丢失，找回来才能借出');
+  }
 
   // 借出前把名字也校验一遍：to_person 来自请求体，可能是数字
   if (typeof input.to_person !== 'string' || !input.to_person.trim()) {
     throw new HttpError(400, '请填写借给谁');
   }
 
+  // due_at / note 同样来自 JSON：字符串时间戳会让 days_out 变成 NaN，
+  // 对象 note 则在写 lends 时 TypeError → 500。写库前统一挡住。
+  const dueAt = input.due_at ?? null;
+  if (dueAt !== null && (typeof dueAt !== 'number' || !Number.isFinite(dueAt))) {
+    throw new HttpError(400, '约定归还时间不合法');
+  }
+  const note = validateNote(input.note);
+
   const open = db
     .prepare('SELECT id FROM lends WHERE item_id = ? AND returned_at IS NULL LIMIT 1')
     .get(itemId);
   if (open) throw new HttpError(400, '这件东西已经借出去了，先归还再借');
 
-  const ts = now();
+  const serverNow = now();
+  const ts = coerceEventAt(input.at, serverNow);
   const res = db
     .prepare(
       `INSERT INTO lends (item_id, to_person, out_at, due_at, actor_id, note)
        VALUES (?, ?, ?, ?, ?, ?)`,
     )
-    .run(itemId, input.to_person.trim(), ts, input.due_at ?? null, input.actor_id ?? null, input.note ?? null);
+    .run(itemId, input.to_person.trim(), ts, dueAt, input.actor_id ?? null, note);
 
-  const event = appendEvent(db, itemId, 'lend', { note: input.to_person, actor_id: input.actor_id });
-  recordChange(db, 'lend', String(res.lastInsertRowid), 'upsert', ts);
+  // 事件时间与 lends.out_at 用同一个值，否则「按借出日期排序」和
+  // 「按事件时间排序」会得出两个不同的先后顺序。
+  const event = appendEvent(db, itemId, 'lend', { note: input.to_person, actor_id: input.actor_id, at: ts });
+  recordChange(db, 'lend', String(res.lastInsertRowid), 'upsert', serverNow);
   return { event, lend_id: Number(res.lastInsertRowid) };
 }
 
 export function returnItem(
   db: DB,
   itemId: string,
-  opts: { note?: string | null; actor_id?: number | null } = {},
+  opts: { note?: string | null; actor_id?: number | null; at?: number } = {},
 ): Event {
   const open = db
     .prepare('SELECT id FROM lends WHERE item_id = ? AND returned_at IS NULL LIMIT 1')
     .get(itemId) as { id: number } | undefined;
   if (!open) throw new HttpError(400, '这件东西没有借出记录');
 
-  const ts = now();
+  // 丢失的东西不该被直接「归还」：先在 UPDATE lends 之前挡住，
+  // 避免关掉借出记录后 appendEvent 才抛错、留下不一致的状态。
+  const state = db.prepare('SELECT last_type FROM item_current WHERE item_id = ?').get(itemId) as
+    | { last_type: string | null }
+    | undefined;
+  if (state?.last_type === 'lost') {
+    throw new HttpError(400, '这件东西已标记丢失，找回来才能归还');
+  }
+  // 丢弃同样要在 UPDATE lends 之前挡住。否则借出记录先被关掉，
+  // 后面 appendEvent 才因为「已丢弃」抛错，留下一条已归还但没有 return 事件的脏数据。
+  if (state?.last_type === 'discard') {
+    throw new HttpError(400, '这件东西已经标记丢弃了，不能归还');
+  }
+
+  const serverNow = now();
+  const ts = coerceEventAt(opts.at, serverNow);
+  // note 来自请求体，可能是数字/对象。必须先校验再 UPDATE lends：
+  // 否则借出记录已经关掉，appendEvent 才因为 note 类型抛 400，
+  // 留下「已归还但没有 return 事件」的半截状态。
+  const note = validateNote(opts.note);
   db.prepare('UPDATE lends SET returned_at = ? WHERE id = ?').run(ts, open.id);
-  recordChange(db, 'lend', String(open.id), 'upsert', ts);
-  return appendEvent(db, itemId, 'return', { note: opts.note ?? null, actor_id: opts.actor_id });
+  recordChange(db, 'lend', String(open.id), 'upsert', serverNow);
+  return appendEvent(db, itemId, 'return', { note, actor_id: opts.actor_id, at: ts });
 }
 
 /** 借出未还清单 */
@@ -677,8 +848,14 @@ export function listItems(db: DB, opts: ListItemsOptions = {}): { items: ItemWit
   if (opts.q) {
     // 关键词命中用 LIKE 实现（不依赖 FTS 语法，任何字符都安全）。
     // FTS 索引仍用于 /api/ai/ask 的搜索路径，那里有独立的三路检索。
-    const like = `%${opts.q.trim()}%`;
-    where.push(`(i.name LIKE ? OR i.category LIKE ? OR COALESCE(i.note, '') LIKE ?)`);
+    //
+    // 注意 % 和 _ 是 LIKE 的通配符：用户搜「100%」「A_01」时不能原样拼进去，
+    // 否则搜「%」会匹配整个库，搜「_」会匹配任意单字。
+    const escaped = opts.q.trim().replace(/[\\%_]/g, '\\$&');
+    const like = `%${escaped}%`;
+    where.push(
+      `(i.name LIKE ? ESCAPE '\\' OR i.category LIKE ? ESCAPE '\\' OR COALESCE(i.note, '') LIKE ? ESCAPE '\\')`,
+    );
     params.push(like, like, like);
   }
 

@@ -54,16 +54,19 @@ export async function rescheduleLendReminders(): Promise<{ scheduled: number; ov
   const ok = await ensureNotificationSetup();
   if (!ok) return { scheduled: 0, overdue: 0 };
 
-  await Notifications.cancelAllScheduledNotificationsAsync();
-
+  // 先拿借出清单，确认拿到了再取消旧通知。
+  // 之前的顺序是先 cancelAll 再请求 /lends/open；断网时请求失败直接 return，
+  // 旧提醒已经全被取消，这一轮又什么都没排上——用户会突然收不到任何到期提醒。
   let lends: Awaited<ReturnType<typeof api.openLends>>['lends'];
   try {
     const r = await api.openLends();
     lends = r.lends;
   } catch {
-    // 离线时不排期，下次联网再说
+    // 离线时不排期，下次联网再说；保留上一轮已经排好的通知
     return { scheduled: 0, overdue: 0 };
   }
+
+  await Notifications.cancelAllScheduledNotificationsAsync();
 
   let scheduled = 0;
   let overdueCount = 0;

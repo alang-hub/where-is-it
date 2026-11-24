@@ -229,7 +229,9 @@ describe('部署自检', () => {
       'old-op',
       'item_create',
       '{}',
-      Date.now() - 30 * 86_400_000,
+      // 幂等日志现在默认保留 180 天（要覆盖离线队列的有效期），
+      // 所以过期样本必须放到 180 天以前。
+      Date.now() - 200 * 86_400_000,
     );
 
     const r = await req('POST', '/api/admin/cleanup');

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -46,18 +46,23 @@ export default function LabelScreen() {
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [includeDescendants, setIncludeDescendants] = useState(true);
+  const genRef = useRef(0);
 
   const load = useCallback(async () => {
     if (!id) return;
+    // 快速反复切换「含子容器」时，只认最后一次的结果
+    const gen = ++genRef.current;
     setErr(null);
     setLoading(true);
     try {
       const base = await api.placeLabel(id);
+      if (gen !== genRef.current) return;
       const list: LabelData[] = [base];
 
       if (includeDescendants) {
         // 取该位置下所有子容器，一并生成贴纸
         const tree = await api.placeTree();
+        if (gen !== genRef.current) return;
         const collect = (nodes: typeof tree.tree, under: string, acc: LabelData[]) => {
           for (const n of nodes) {
             if (n.id === under) {
@@ -85,6 +90,7 @@ export default function LabelScreen() {
         // 补全子容器的完整路径
         if (list.length > 1) {
           const full = await api.placeLabels(list.map((l) => l.place_id));
+          if (gen !== genRef.current) return;
           const byId = new Map(full.labels.map((l) => [l.place_id, l]));
           setLabels(list.map((l) => byId.get(l.place_id) ?? l));
           setLoading(false);
@@ -92,11 +98,13 @@ export default function LabelScreen() {
         }
       }
 
+      if (gen !== genRef.current) return;
       setLabels(list);
     } catch (e) {
+      if (gen !== genRef.current) return;
       setErr(e instanceof Error ? e.message : '生成贴纸失败');
     } finally {
-      setLoading(false);
+      if (gen === genRef.current) setLoading(false);
     }
   }, [id, includeDescendants]);
 

@@ -4,28 +4,17 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { theme, palette, PHOTO_OVERLAY } from '../theme';
 import { photoUrl, type Item } from '../api';
 
-/** 图片 URL 是异步拼的，用一个小 hook 缓存，避免每帧都算 */
-const urlCache = new Map<string, string>();
+/** 图片 URL 异步拼装；缓存交给 photoUrl（键含 base，切主备地址不会裂图） */
 function usePhotoUrl(filename: string | null): string | null {
-  const [url, setUrl] = useState<string | null>(() =>
-    filename ? (urlCache.get(filename) ?? null) : null,
-  );
+  const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     if (!filename) {
       setUrl(null);
       return;
     }
-    const hit = urlCache.get(filename);
-    if (hit) {
-      setUrl(hit);
-      return;
-    }
     let alive = true;
     photoUrl(filename).then((u) => {
-      if (alive && u) {
-        urlCache.set(filename, u);
-        setUrl(u);
-      }
+      if (alive) setUrl(u);
     });
     return () => {
       alive = false;

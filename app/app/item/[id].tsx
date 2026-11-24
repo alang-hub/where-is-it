@@ -20,7 +20,8 @@ import * as Haptics from 'expo-haptics';
 import { theme, palette, CATEGORIES } from '../src/theme';
 import { LocationBanner } from '../src/components/ItemCard';
 import { Skeleton, PrimaryButton, GhostButton, Divider } from '../src/components/ui';
-import { api, photoUrl, type Item, type HistoryEntry } from '../src/api';
+import { api, ApiError, photoUrl, type Item, type HistoryEntry } from '../src/api';
+import { cacheItems, getCachedItem } from '../src/offline';
 import { usePlaces } from '../src/store';
 import { writeOrQueue } from '../src/sync';
 
@@ -63,6 +64,43 @@ function relTime(ts: number): string {
   return `${Math.floor(mon / 12)} 年前`;
 }
 
+function lastActionText(type: string | null, at: number): string {
+  const t = relTime(at);
+  switch (type) {
+    case 'move':
+      return `${t}移动`;
+    case 'lend':
+      return `${t}借出`;
+    case 'return':
+      return `${t}归还`;
+    case 'lost':
+      return `${t}标记丢失`;
+    case 'found':
+      return `${t}找回`;
+    case 'discard':
+      return `${t}丢弃`;
+    default:
+      return `${t}放入`;
+  }
+}
+
+/** 从扁平位置表拼出某个位置的完整链，用于离线移动后的乐观更新 */
+function placeChainFor(
+  id: string,
+  places: { id: string; parent_id: string | null; name: string }[],
+): { id: string; name: string }[] {
+  const byId = new Map(places.map((p) => [p.id, p]));
+  const chain: { id: string; name: string }[] = [];
+  const seen = new Set<string>();
+  let cur = byId.get(id);
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    chain.unshift({ id: cur.id, name: cur.name });
+    cur = cur.parent_id ? byId.get(cur.parent_id) : undefined;
+  }
+  return chain;
+}
+
 export default function ItemDetail() {
   const dark = useColorScheme() === 'dark';
   const p = palette(dark);
@@ -74,6 +112,7 @@ export default function ItemDetail() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [imgUrl, setImgUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [fromCache, setFromCache] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const [moveOpen, setMoveOpen] = useState(false);
@@ -90,6 +129,11 @@ export default function ItemDetail() {
   const [photoBusy, setPhotoBusy] = useState(false);
 
   const loadGen = useRef(0);
+  /** 移动/借出/归还共用一把同步锁，防连点产生重复事件 */
+  const actionLock = useRef(false);
+  /** 编辑/换图各自一把锁，防弹窗按钮连点 */
+  const saveLock = useRef(false);
+  const photoLock = useRef(false);
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -100,13 +144,36 @@ export default function ItemDetail() {
       if (gen !== loadGen.current) return; // 已被更新的一次加载取代
       setItem(r.item);
       setHistory(r.history);
+      setFromCache(false);
       setErr(null); // 旧请求失败留下的错误不能盖住这次成功
       photoUrl(r.item.photo).then((url) => {
         if (gen === loadGen.current) setImgUrl(url);
       });
     } catch (e) {
       if (gen !== loadGen.current) return;
-      setErr(e instanceof Error ? e.message : '加载失败');
+      /**
+       * 断网时首页还能列出缓存，点进来却直接报错，等于「能看目录、看不了正文」。
+       * 这里回落到本地副本：基本信息和位置都能看，改动仍走离线队列。
+       * 时间线没有缓存，只能空着——不编造。
+       *
+       * 只对网络错误/服务端 5xx 回落。服务端明确说 404（东西被家人删了），
+       * 不能拿旧副本继续显示，否则用户会以为它还在。
+       */
+      const status = e instanceof ApiError ? e.status : 0;
+      const cached = status === 0 || status >= 500 ? await getCachedItem(id) : null;
+      if (gen !== loadGen.current) return;
+      if (cached) {
+        setItem(cached);
+        setHistory([]);
+        setFromCache(true);
+        setErr(null);
+        photoUrl(cached.photo).then((url) => {
+          if (gen === loadGen.current) setImgUrl(url);
+        });
+      } else {
+        setFromCache(false);
+        setErr(e instanceof Error ? e.message : '加载失败');
+      }
     } finally {
       if (gen === loadGen.current) setLoading(false);
     }
@@ -133,25 +200,42 @@ export default function ItemDetail() {
       Alert.alert('名字不能空', '写一个能认出来的名字。');
       return;
     }
+    if (!item || saveLock.current) return;
+    saveLock.current = true;
     setSaving(true);
+    const note = editNote.trim() ? editNote.trim() : null;
     try {
-      const r = await api.updateItem(id!, {
-        name: n,
-        category: editCategory,
-        note: editNote.trim() ? editNote.trim() : null,
-      });
-      setItem(r.item);
-      setEditOpen(false);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      // 改名/改分类/改备注走离线队列：服务端的 rename_item 操作早就有了，
+      // 但之前这里直接调 api.updateItem，断网时会直接失败，离线队列形同虚设。
+      const r = await writeOrQueue(
+        () => api.updateItem(id!, { name: n, category: editCategory, note }),
+        'rename_item',
+        { item_id: id!, name: n, category: editCategory, note },
+      );
+      if (r.queued) {
+        const next: Item = { ...item, name: n, category: editCategory, note };
+        setItem(next);
+        await cacheItems([next]);
+        setEditOpen(false);
+        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        Alert.alert('已改好', '现在连不上服务器，改动已存本地，联网后自动同步。');
+      } else {
+        setItem(r.result.item);
+        setEditOpen(false);
+        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      }
     } catch (e) {
       Alert.alert('没改成', e instanceof Error ? e.message : '未知错误');
     } finally {
+      saveLock.current = false;
       setSaving(false);
     }
   }
 
   /** 换照片：直接从相册挑，服务端按内容哈希去重 */
   async function pickNewPhoto() {
+    if (photoLock.current) return;
+    photoLock.current = true;
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
@@ -168,25 +252,45 @@ export default function ItemDetail() {
       const file = await shrink(result.assets[0].uri);
       const r = await api.replacePhoto(id!, file);
       setItem(r.item);
-      photoUrl(r.item.photo).then(setImgUrl);
+      const url = await photoUrl(r.item.photo);
+      setImgUrl(url);
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (e) {
       Alert.alert('换不了', e instanceof Error ? e.message : '未知错误');
     } finally {
+      photoLock.current = false;
       setPhotoBusy(false);
     }
   }
 
-  async function doMove(toPlaceId: string) {    setBusy(true);
+  async function doMove(toPlaceId: string) {
+    // 弹窗里连续快点两个位置：没有这层同步锁会并发两次 moveItem /
+    // 两次离线入队，时间线和缓存都会乱。busy 是 state，同一批次里挡不住。
+    if (!item || actionLock.current) return;
+    actionLock.current = true;
+    setBusy(true);
     try {
       const r = await writeOrQueue(
-        () => api.moveItem(id!, toPlaceId),
+        (requestId) => api.moveItem(id!, toPlaceId, undefined, requestId),
         'move_item',
         { item_id: id!, to_place_id: toPlaceId },
       );
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setMoveOpen(false);
       if (r.queued) {
+        // 离线时服务端拿不到新位置，如果页面还显示旧位置，
+        // 用户会以为没记上又点一次。这里直接乐观更新，并落本地缓存。
+        const target = flat.find((f) => f.id === toPlaceId);
+        const next: Item = {
+          ...item,
+          place_id: toPlaceId,
+          path: target?.path ?? item.path,
+          place_chain: target ? placeChainFor(toPlaceId, flat) : item.place_chain,
+          last_type: 'move',
+          last_at: Date.now(),
+        };
+        setItem(next);
+        await cacheItems([next]);
         Alert.alert('已记下', '现在连不上服务器，这个移动操作已存本地，联网后自动生效。');
       } else {
         await load();
@@ -194,17 +298,19 @@ export default function ItemDetail() {
     } catch (e) {
       Alert.alert('移动失败', e instanceof Error ? e.message : '未知错误');
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   }
 
   async function doLend() {
-    if (!lendTo.trim()) return;
+    const who = lendTo.trim();
+    if (!who || !item || actionLock.current) return;
+    actionLock.current = true;
     setBusy(true);
     try {
-      const who = lendTo.trim();
       const r = await writeOrQueue(
-        () => api.itemEvent(id!, { type: 'lend', to_person: who }),
+        (requestId) => api.itemEvent(id!, { type: 'lend', to_person: who }, requestId),
         'lend',
         { item_id: id!, to_person: who },
       );
@@ -212,6 +318,17 @@ export default function ItemDetail() {
       setLendOpen(false);
       setLendTo('');
       if (r.queued) {
+        // 不乐观更新的话，页面仍显示“没借出”，用户会再借一次，
+        // 离线队列里就会多出一条注定失败的 lend。
+        const next: Item = {
+          ...item,
+          is_lent: true,
+          lent_to: who,
+          last_type: 'lend',
+          last_at: Date.now(),
+        };
+        setItem(next);
+        await cacheItems([next]);
         Alert.alert('已记下', `借给${who}的记录已存本地，联网后自动生效。`);
       } else {
         await load();
@@ -219,20 +336,32 @@ export default function ItemDetail() {
     } catch (e) {
       Alert.alert('借出失败', e instanceof Error ? e.message : '未知错误');
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   }
 
   async function doReturn() {
+    if (!item || actionLock.current) return;
+    actionLock.current = true;
     setBusy(true);
     try {
       const r = await writeOrQueue(
-        () => api.itemEvent(id!, { type: 'return' }),
+        (requestId) => api.itemEvent(id!, { type: 'return' }, requestId),
         'return',
         { item_id: id! },
       );
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       if (r.queued) {
+        const next: Item = {
+          ...item,
+          is_lent: false,
+          lent_to: null,
+          last_type: 'return',
+          last_at: Date.now(),
+        };
+        setItem(next);
+        await cacheItems([next]);
         Alert.alert('已记下', '归还记录已存本地，联网后自动生效。');
       } else {
         await load();
@@ -240,6 +369,7 @@ export default function ItemDetail() {
     } catch (e) {
       Alert.alert('操作失败', e instanceof Error ? e.message : '未知错误');
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   }
@@ -284,7 +414,8 @@ export default function ItemDetail() {
           style: 'destructive',
           onPress: async () => {
             try {
-              await api.itemEvent(id!, { type: 'discard' });
+              const requestId = `discard-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+              await api.itemEvent(id!, { type: 'discard' }, requestId);
               await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
               router.back();
             } catch (e) {
@@ -375,6 +506,23 @@ export default function ItemDetail() {
           </Pressable>
         </View>
 
+        {fromCache ? (
+          <View
+            style={{
+              marginHorizontal: 16,
+              marginBottom: 8,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderRadius: theme.radius.md,
+              backgroundColor: dark ? '#2A251D' : '#F2EEE8',
+            }}
+          >
+            <Text style={{ fontSize: 12, color: p.textMuted, lineHeight: 18 }}>
+              离线·显示的是上次同步的副本。移动、借还和改信息会先存本机；换图、丢弃和删除需要联网。
+            </Text>
+          </View>
+        ) : null}
+
         {/* 大图：照片是主角。点图可以换一张 */}
         <Pressable onPress={pickNewPhoto} disabled={photoBusy} style={({ pressed }) => ({ opacity: pressed ? 0.88 : 1 })}>
           {imgUrl ? (
@@ -409,7 +557,7 @@ export default function ItemDetail() {
             <Text style={{ fontSize: 13, color: p.textMuted }}>{item.category}</Text>
             <Text style={{ fontSize: 13, color: p.textFaint }}>·</Text>
             <Text style={{ fontSize: 13, color: p.textMuted }}>
-              {item.last_at ? `${relTime(item.last_at)}放入` : '还没有位置记录'}
+              {item.last_at ? lastActionText(item.last_type, item.last_at) : '还没有位置记录'}
             </Text>
             <Text style={{ fontSize: 13, color: p.textFaint }}>·</Text>
             <Text style={{ fontSize: 12, color: p.textMuted }}>{item.creator_name}记的</Text>
@@ -461,7 +609,9 @@ export default function ItemDetail() {
               它经历过什么
             </Text>
             {history.length === 0 ? (
-              <Text style={{ fontSize: 13, color: p.textMuted }}>还没有记录</Text>
+              <Text style={{ fontSize: 13, color: p.textMuted }}>
+                {fromCache ? '离线时看不到时间线，联网后再看。' : '还没有记录'}
+              </Text>
             ) : (
               history.map((e, i) => {
                 const d = describeEvent(e);

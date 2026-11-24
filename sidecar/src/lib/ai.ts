@@ -16,6 +16,21 @@ export interface AiConfig {
   timeoutMs: number;
 }
 
+/**
+ * 从环境变量读数字，必须有兜底。
+ *
+ * `Number('abc')` 是 NaN，而 NaN 会安静地把功能弄坏：
+ *   · DAILY_AI_LIMIT=abc → 配额永远判为 0 → 每次都说「今天额度用完了」
+ *   · AI_TIMEOUT_MS=abc  → setTimeout(NaN) 当 0 处理 → 请求立刻超时
+ * 配置里打错一个字，整个 AI 就像坏了一样，日志里还看不到原因。
+ */
+function envNumber(raw: string | undefined, fallback: number, min = 0): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < min) return fallback;
+  return n;
+}
+
 export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig {
   return {
     apiKey: env.AI_API_KEY ?? '',
@@ -23,8 +38,9 @@ export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig {
     visionModel: env.AI_VISION_MODEL ?? 'qwen-vl-plus',
     chatModel: env.AI_CHAT_MODEL ?? 'qwen-plus',
     embedModel: env.AI_EMBED_MODEL ?? 'text-embedding-v3',
-    dailyLimit: Number(env.DAILY_AI_LIMIT ?? 300),
-    timeoutMs: Number(env.AI_TIMEOUT_MS ?? 25_000),
+    // 0 允许用来主动关闭 AI；NaN / 负数回落到默认额度
+    dailyLimit: envNumber(env.DAILY_AI_LIMIT, 300),
+    timeoutMs: envNumber(env.AI_TIMEOUT_MS, 25_000, 1),
   };
 }
 
@@ -77,14 +93,22 @@ async function acquireSlot(): Promise<void> {
     activeCalls++;
     return;
   }
+  // 排队等令牌。令牌由 releaseSlot 直接转移过来，这里不再 ++：
+  // 之前唤醒后自己 ++ 有个微任务窗口——releaseSlot 先 activeCalls-- 再 next()，
+  // 从 resolve 到本行执行之间若有新请求进来看到 activeCalls<MAX，会抢占槽位，
+  // 导致并发数短暂超过上限。
   await new Promise<void>((resolve) => waiters.push(resolve));
-  activeCalls++;
 }
 
 function releaseSlot(): void {
-  activeCalls--;
   const next = waiters.shift();
-  if (next) next();
+  if (next) {
+    // 有人排队：把这个槽直接转给他，activeCalls 保持不变（令牌守恒）
+    next();
+  } else {
+    // 没人等，才真正释放槽
+    activeCalls--;
+  }
 }
 
 /** 获取当前 AI 负载，用于诊断 */
@@ -193,8 +217,11 @@ async function chat(
     );
 
     if (!res.ok) {
+      // 上游响应体可能含内部端点、路径或密钥提示，不回传给客户端。
+      // 详细原因只写服务端日志供排查，对外统一一句可操作的文案。
       const body = await res.text().catch(() => '');
-      throw new Error(`AI 接口返回 ${res.status}: ${body.slice(0, 200)}`);
+      console.warn(`[AI] 上游返回 ${res.status}:`, body.slice(0, 300));
+      throw new Error(`AI 服务暂时不可用（${res.status}），可以直接手动填写`);
     }
     const json = (await res.json()) as {
       choices?: { message?: { content?: string } }[];

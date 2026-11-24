@@ -102,15 +102,11 @@ docker compose up -d --build
 docker compose logs -f sidecar
 ```
 
-看到「服务端已启动」和「已创建管理员」就对了。
+看到「服务端已启动」和邀请码日志就对了。当前 compose 默认只跑 `sidecar` 一个容器（内网直连 HTTP，没有 Caddy），所以**没有证书要等**——浏览器直接开 `http://NAS的内网IP:8090` 即可。
 
-然后看证书：
-
-```bash
-docker compose logs -f caddy
-```
-
-等出现 `certificate obtained successfully`。**通常 10–60 秒**。
+> 如果你自行在 compose 里加了 Caddy 做 HTTPS 域名访问，那才需要等证书：
+> `docker compose logs -f caddy`，看到 `certificate obtained successfully` 再继续。
+> 反代模式下记得在 `.env` 里设 `TRUST_PROXY=1`，否则登录限流会把所有请求的来源记为 `unknown`。
 
 ---
 
@@ -173,16 +169,16 @@ docker compose build sidecar 2>&1 | tail -40
 
 ```bash
 docker compose ps
-docker compose logs caddy | tail -30
+docker compose logs sidecar | tail -30
 ```
 
 先在**内网**验证服务本身：
 
 ```
-http://NAS的内网IP:8080
+http://NAS的内网IP:8090
 ```
 
-打得开 = 服务正常，问题在证书/域名这一层。
+打得开 = 服务正常。如果你加了 Caddy 反代却打不开，问题在证书/域名这一层（这时才看 `docker compose logs caddy`）。
 
 ### 证书签不下来
 
@@ -249,12 +245,12 @@ rsync -av ./data/app/photos/ /另一个卷/photos-backup/
 docker compose up -d --build
 ```
 
-浏览器开 `http://NAS的内网IP:8080`。
+浏览器开 `http://NAS的内网IP:8090`。
 
 功能完全一样，包括 AI。差别只有：
 
 - 只能局域网访问
-- 明文 HTTP，密码在局域网可见。**别把 8080 映射到公网**
+- 明文 HTTP，密码在局域网可见。**别把 8090 映射到公网**（compose 里 `"8090:3000"` 默认绑所有网卡，若 NAS 有多网卡/公网 IP，建议改成 `"192.168.x.x:8090:3000"` 只绑内网地址）
 
 之后想上公网，补 `.env` 再 `docker compose up -d`，数据不动。
 

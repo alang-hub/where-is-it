@@ -279,6 +279,9 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
 
   var TOKEN_KEY = "whereisit.web.token";
   var state = { token: null, tree: [], flat: [], placeId: null, view: "all" };
+  // 视图代号：搜索和切换位置都是异步的，快速连点时旧请求可能后返回，
+  // 覆盖掉新结果。每次发起新视图就 +1，写 DOM 前校验自己是否还是最新的。
+  var viewGen = 0;
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -409,6 +412,17 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
   }
 
   function logout(silent) {
+    // 退出要同时撤销服务端 token：否则它仍有效 90 天且滑动续期，
+    // 一旦从 localStorage/备份/扩展里泄露就能长期冒用。
+    // 先抓下 token（清 state 后就没了），异步通知服务端；
+    // 无论服务端是否成功，本地登录态都必须立刻清掉，不能把用户困在已登录界面。
+    const token = state.token;
+    if (token) {
+      fetch("/api/auth/logout", {
+        method: "POST",
+        headers: { authorization: "Bearer " + token },
+      }).catch(() => {});
+    }
     state.token = null;
     localStorage.removeItem(TOKEN_KEY);
     $("app").classList.add("hide");
@@ -493,11 +507,13 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
   }
 
   async function renderAll() {
+    var gen = ++viewGen;
     var content = $("content");
     content.innerHTML = '<div class="empty">加载中…</div>';
 
     try {
       var st = await api("/stats");
+      if (gen !== viewGen) return; // 已经有更新的视图请求，丢弃这次旧结果
 
       $("statsBar").innerHTML =
         '<div class="card stats">' +
@@ -557,11 +573,27 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
         }
 
         var res = await api("/places/" + encodeURIComponent(state.view) + "/items?descendants=1");
-        html += '<div class="hd">这里的东西（' + res.items.length + '）</div><div class="card">';
+        if (gen !== viewGen) return; // 第二个 await 之后也要再校验一次
+        // 后端返回 next_cursor 表示还有下一页；这里只取第一页，
+        // 达到上限时如实标注，别让用户以为「这个位置只有 200 件」。
+        var capped = !!res.next_cursor;
+        html +=
+          '<div class="hd">这里的东西（<span id="placeItemCount">' +
+          res.items.length +
+          '</span><span id="placeMorePlus">' +
+          (capped ? '+' : '') +
+          '</span>）</div><div class="card">';
         if (!res.items.length) {
           html += '<div class="empty"><span class="ico">📦</span>这个位置还是空的</div>';
         } else {
           res.items.forEach(function (it) { html += itemRow(it); });
+          if (capped) {
+            // 第一页之后还有：按钮追加下一页，而不是告诉用户「去用 App」
+            html +=
+              '<button class="ghost" id="loadMoreBtn" data-cursor="' +
+              esc(res.next_cursor) +
+              '" style="width:100%;height:42px;font-size:13px;margin-top:6px">加载更多</button>';
+          }
         }
         html += "</div>";
       }
@@ -576,8 +608,55 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
           renderAll();
         });
       });
+
+      // 位置物品分页：追加下一页，保留已经渲染的行
+      var moreBtn = document.getElementById("loadMoreBtn");
+      if (moreBtn) {
+        moreBtn.addEventListener("click", function () { loadMorePlace(gen, moreBtn); });
+      }
     } catch (e) {
+      if (gen !== viewGen) return;
       content.innerHTML = '<div class="banner bad">' + esc(e.message) + "</div>";
+    }
+  }
+
+  /** 位置视图追加下一页（/places/:id/items 的 cursor 分页） */
+  async function loadMorePlace(gen, btn) {
+    if (btn.disabled) return;
+    var place = state.view;
+    var cursor = btn.getAttribute("data-cursor") || "";
+    if (!place || place === "all" || !cursor) return;
+
+    btn.disabled = true;
+    btn.textContent = "加载中…";
+    try {
+      var res = await api(
+        "/places/" + encodeURIComponent(place) +
+        "/items?descendants=1&limit=200&cursor=" + encodeURIComponent(cursor),
+      );
+      // 期间切了位置/刷新过，丢掉这批结果
+      if (gen !== viewGen) return;
+
+      btn.insertAdjacentHTML("beforebegin", res.items.map(itemRow).join(""));
+      var countEl = document.getElementById("placeItemCount");
+      if (countEl) {
+        countEl.textContent = String((parseInt(countEl.textContent, 10) || 0) + res.items.length);
+      }
+
+      if (res.next_cursor) {
+        btn.disabled = false;
+        btn.textContent = "加载更多";
+        btn.setAttribute("data-cursor", res.next_cursor);
+      } else {
+        var plus = document.getElementById("placeMorePlus");
+        if (plus) plus.textContent = "";
+        btn.remove();
+      }
+    } catch (e) {
+      if (gen !== viewGen) return;
+      btn.disabled = false;
+      btn.textContent = "加载更多";
+      toast(e.message);
     }
   }
 
@@ -609,9 +688,15 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
     );
   }
 
+  // 数值兜底：后端某个统计字段缺失/为 null/是 NaN 时显示「—」，
+  // 而不是给用户一片 undefined / NaN。保持纯展示，不做业务判断。
+  function num(v) {
+    return typeof v === "number" && isFinite(v) ? String(v) : "—";
+  }
+
   function kpi(label, value, hint) {
     return (
-      '<div class="kpi"><div class="k">' + esc(label) + '</div><div class="v">' + value + "</div>" +
+      '<div class="kpi"><div class="k">' + esc(label) + '</div><div class="v">' + num(value) + "</div>" +
       (hint ? '<div class="h">' + esc(hint) + "</div>" : "") +
       "</div>"
     );
@@ -626,8 +711,10 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
       var html = "";
 
       // ── 磁盘水位 ──
-      if (d.storage.disk && d.storage.disk.total > 0) {
-        var usedPct = Math.round((1 - d.storage.disk.free / d.storage.disk.total) * 100);
+      if (d.storage.disk && Number(d.storage.disk.total) > 0 && isFinite(d.storage.disk.free)) {
+        // free 为 null/非数时算出的 NaN 会产出无效的 width:NaN%，进度条直接不显示；
+        // 钳制到 0..100 也防止 free>total 时宽度溢出容器。
+        var usedPct = Math.max(0, Math.min(100, Math.round((1 - d.storage.disk.free / d.storage.disk.total) * 100)));
         var cls = usedPct > 92 ? "bad" : usedPct > 80 ? "warn" : "";
         html += '<div class="hd">磁盘</div><div class="card" style="padding:15px">';
         html += '<div class="row"><div class="grow" style="font-weight:600">剩余 ' +
@@ -660,8 +747,8 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
         html += kv("端点", '<span class="mono">' + esc(d.ai.base_url) + "</span>");
         html += kv("识别模型", esc(d.ai.vision_model));
         html += kv("问答模型", esc(d.ai.chat_model));
-        html += kv("今日用量", d.ai.used_today + " / " + d.ai.daily_limit + " 次");
-        html += kv("并发", d.ai.load.active + " 进行中，" + d.ai.load.queued + " 排队");
+        html += kv("今日用量", num(d.ai.used_today) + " / " + num(d.ai.daily_limit) + " 次");
+        html += kv("并发", num(d.ai.load.active) + " 进行中，" + num(d.ai.load.queued) + " 排队");
       } else {
         html += kv("影响", "拍照不会自动识别名字，问答只做关键词检索");
         html += kv(
@@ -750,7 +837,23 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
       var res = await fetch("/api/admin/backup", {
         headers: { authorization: "Bearer " + state.token },
       });
-      if (!res.ok) throw new Error("备份失败 " + res.status);
+      // 和 api() 保持一致：token 失效要退回登录页，不能让界面卡在
+      // 「已登录但每个请求都 401」的状态。
+      if (res.status === 401) {
+        logout(true);
+        throw new Error("登录已过期，请重新登录");
+      }
+      if (!res.ok) {
+        // 把后端的错误文案读出来（尤其 403「只有管理员能做这个操作」），
+        // 而不是只显示「备份失败 403」。
+        var errText = await res.text().catch(function () { return ""; });
+        var errMsg = "备份失败 " + res.status;
+        try {
+          var d = JSON.parse(errText);
+          if (d.error) errMsg = d.error;
+        } catch (e) {}
+        throw new Error(errMsg);
+      }
 
       var blob = await res.blob();
       var url = URL.createObjectURL(blob);
@@ -796,12 +899,14 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
     var q = $("q").value.trim();
     if (!q) { state.view = "all"; renderAll(); return; }
 
+    var gen = ++viewGen;
     var content = $("content");
     content.innerHTML = '<div class="empty">搜索中…</div>';
     $("crumbs").textContent = "搜索：" + q;
 
     try {
       var r = await api("/ai/ask", { method: "POST", body: { q: q } });
+      if (gen !== viewGen) return; // 快速连搜/搜完立刻切位置：丢弃旧结果
       var html = "";
 
       if (r.answer) {
@@ -825,6 +930,7 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
       content.innerHTML = html;
       $("statsBar").innerHTML = "";
     } catch (e) {
+      if (gen !== viewGen) return;
       content.innerHTML = '<div class="banner bad">' + esc(e.message) + "</div>";
     }
   }

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -17,6 +17,8 @@ import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
 import { theme, palette, CATEGORIES } from '../theme';
 import { api, photoUrl, type Item } from '../api';
+import { writeOrQueue } from '../sync';
+import { cacheItems } from '../offline';
 
 /**
  * 一条记录（列表用）
@@ -73,6 +75,9 @@ export function ItemRow({
   const [menuOpen, setMenuOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  /** 弹窗按钮连点的同步锁：busy 是 state，同一批次里挡不住第二次点击 */
+  const saveLock = useRef(false);
+  const photoLock = useRef(false);
 
   const [name, setName] = useState(item.name);
   const [note, setNote] = useState(item.note ?? '');
@@ -99,24 +104,39 @@ export function ItemRow({
       Alert.alert('名字不能空', '写一个能认出来的名字。');
       return;
     }
+    if (saveLock.current) return;
+    saveLock.current = true;
     setBusy(true);
+    const nextNote = note.trim() ? note.trim() : null;
     try {
-      const r = await api.updateItem(item.id, {
-        name: n,
-        category,
-        note: note.trim() ? note.trim() : null,
-      });
+      // 列表里的改名也走离线队列：服务端支持 rename_item，
+      // 断网时不该只弹一句「没改成」。
+      const r = await writeOrQueue(
+        () => api.updateItem(item.id, { name: n, category, note: nextNote }),
+        'rename_item',
+        { item_id: item.id, name: n, category, note: nextNote },
+      );
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setEditOpen(false);
-      onChanged?.(r.item);
+      if (r.queued) {
+        const next: Item = { ...item, name: n, category, note: nextNote };
+        onChanged?.(next);
+        await cacheItems([next]);
+        Alert.alert('已改好', '现在连不上服务器，改动已存本地，联网后自动同步。');
+      } else {
+        onChanged?.(r.result.item);
+      }
     } catch (e) {
       Alert.alert('没改成', e instanceof Error ? e.message : '未知错误');
     } finally {
+      saveLock.current = false;
       setBusy(false);
     }
   }
 
   async function replacePhoto() {
+    if (photoLock.current) return;
+    photoLock.current = true;
     setMenuOpen(false);
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -138,6 +158,7 @@ export function ItemRow({
     } catch (e) {
       Alert.alert('换不了', e instanceof Error ? e.message : '未知错误');
     } finally {
+      photoLock.current = false;
       setBusy(false);
     }
   }

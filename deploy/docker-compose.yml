@@ -51,6 +51,9 @@ services:
       - BOOTSTRAP_PIN=${BOOTSTRAP_PIN:-}
       # 家庭成员注册邀请码。不填则每次启动随机生成并打在日志里。
       - SETUP_CODE=${SETUP_CODE:-}
+      # 前面有可信反向代理（Caddy/Nginx）时才设 1：采信 X-Forwarded-For 取最后一段。
+      # 内网直连务必留空，否则客户端伪造头能绕过登录限流。
+      - TRUST_PROXY=${TRUST_PROXY:-}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s

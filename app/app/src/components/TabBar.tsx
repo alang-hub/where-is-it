@@ -43,9 +43,11 @@ export function TabBar({ active, dark = false }: { active: TabKey; dark?: boolea
             onPress={() => {
               if (on) return;
               Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-              // 用 replace 而非 push：_layout 用的是 Stack，push 会每次切 tab
-              // 都往栈里压一页，来回切几次后按返回要退好几遍、还看到重复页面。
-              router.replace(t.href);
+              // 用 navigate 而非 replace：从首页 push 进聊天/设置后，
+              // replace 会把“首页”这一页替换掉，栈里仍留着原来的首页，
+              // 于是返回时看到两个首页。navigate 会优先回到栈里已有的目标页，
+              // 没有时才新建。
+              router.navigate(t.href);
             }}
             style={({ pressed }) => [styles.tab, { opacity: pressed ? 0.55 : 1 }]}
             accessibilityRole="tab"

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -17,7 +17,8 @@ import * as Haptics from 'expo-haptics';
 import { theme, palette } from '../src/theme';
 import { ItemCard, PlaceCard } from '../src/components/ItemCard';
 import { EmptyState, Skeleton, PrimaryButton, GhostButton, SectionTitle } from '../src/components/ui';
-import { api, type Item, type PlaceNode } from '../src/api';
+import { api, ApiError, type Item, type PlaceNode } from '../src/api';
+import { getCachedItemsInPlace } from '../src/offline';
 import { usePlaces } from '../src/store';
 
 /** 在树里找某个节点 */
@@ -43,20 +44,76 @@ export default function PlaceScreen() {
   const [addOpen, setAddOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [busy, setBusy] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreErr, setMoreErr] = useState<string | null>(null);
+  const [fromCache, setFromCache] = useState(false);
+  const [cacheCapped, setCacheCapped] = useState(false);
+  // 位置页用同一个组件渲染不同位置：快速返回/切换时，旧请求的结果
+  // 可能在新位置的数据之后才回来，把 A 的东西追加到 B 的列表里。
+  const reqGen = useRef(0);
 
   const load = useCallback(async () => {
     if (!id) return;
+    const gen = ++reqGen.current;
     setErr(null);
+    setMoreErr(null);
+    // 位置树刷新失败（断网）不该挡住下面读缓存物品
+    await refreshPlaces().catch(() => {});
+    if (gen !== reqGen.current) return;
     try {
-      await refreshPlaces();
       const r = await api.placeItems(id, true);
+      if (gen !== reqGen.current) return;
       setItems(r.items);
+      setNextCursor(r.next_cursor);
+      setFromCache(false);
+      setCacheCapped(false);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '加载失败');
+      if (gen !== reqGen.current) return;
+      const status = e instanceof ApiError ? e.status : 0;
+      // 只有网络/5xx 才拿缓存兜底；404 说明位置被删了，不能装作还在
+      const cached = status === 0 || status >= 500 ? await getCachedItemsInPlace(id, true) : [];
+      if (gen !== reqGen.current) return;
+      if (cached.length > 0) {
+        setItems(cached);
+        setNextCursor(null);
+        setFromCache(true);
+        setCacheCapped(cached.length >= 200);
+        setErr(null);
+      } else {
+        setFromCache(false);
+        setCacheCapped(false);
+        setErr(e instanceof Error ? e.message : '加载失败');
+      }
     } finally {
-      setLoading(false);
+      if (gen === reqGen.current) setLoading(false);
     }
   }, [id, refreshPlaces]);
+
+  /** 位置里超过 200 件时继续翻，别让用户以为「就只有这些」 */
+  async function loadMore() {
+    if (!id || !nextCursor || loadingMore) return;
+    const gen = reqGen.current;
+    setLoadingMore(true);
+    setMoreErr(null);
+    try {
+      const r = await api.placeItems(id, true, 200, nextCursor);
+      // 期间切了位置或重新加载过：这批结果已经不属于当前页面
+      if (gen !== reqGen.current) return;
+      setItems((prev) => {
+        const seen = new Set(prev.map((it) => it.id));
+        return [...prev, ...r.items.filter((it) => !seen.has(it.id))];
+      });
+      setNextCursor(r.next_cursor);
+    } catch (e) {
+      if (gen !== reqGen.current) return;
+      setMoreErr(e instanceof Error ? e.message : '没加载出来，点一下重试');
+    } finally {
+      // 切到别的位置后，旧翻页请求结束不能去清新页面的 loadingMore，
+      // 否则新页面会以为空闲、允许同一个游标再发一遍。
+      if (gen === reqGen.current) setLoadingMore(false);
+    }
+  }
 
   useFocusEffect(
     useCallback(() => {
@@ -91,7 +148,13 @@ export default function PlaceScreen() {
    * 不知道要先做什么。
    */
   function confirmDelete() {
-    if (!id || !node) return;
+    if (!id) return;
+    if (!node) {
+      // 位置树还在加载/刷新失败时点删除，之前直接静默 return，
+      // 按钮看起来像坏了。明确告诉用户现在还不能删。
+      Alert.alert('位置还没加载好', '等位置树刷新完再试一次。');
+      return;
+    }
 
     const childCount = node.children.length;
     const itemCount = node.item_count ?? 0;
@@ -232,12 +295,21 @@ export default function PlaceScreen() {
             dark={dark}
             right={
               items.length > 0 ? (
-                <Text style={{ fontSize: 13, color: p.textMuted }}>{items.length} 件</Text>
+                <Text style={{ fontSize: 13, color: p.textMuted }}>
+                  {items.length}
+                  {nextCursor || cacheCapped ? '+' : ''} 件
+                </Text>
               ) : undefined
             }
           >
             这里的东西
           </SectionTitle>
+
+          {fromCache ? (
+            <Text style={{ fontSize: 12, color: p.textMuted, lineHeight: 18, marginBottom: 10 }}>
+              离线·显示的是上次同步的副本{ cacheCapped ? '（仅前 200 件）' : ''}。
+            </Text>
+          ) : null}
 
           {loading ? (
             <View style={styles.grid}>
@@ -253,7 +325,7 @@ export default function PlaceScreen() {
               <View style={{ flexDirection: 'row', gap: 10 }}>
                 <PrimaryButton
                   label="📷 拍照"
-                  onPress={() => router.push('/scan')}
+                  onPress={() => router.push({ pathname: '/scan', params: { place_id: id } })}
                   dark={dark}
                   style={{ flex: 1 }}
                 />
@@ -266,13 +338,39 @@ export default function PlaceScreen() {
               </View>
             </View>
           ) : (
-            <View style={styles.grid}>
-              {items.map((it) => (
-                <View key={it.id} style={styles.gridItem}>
-                  <ItemCard item={it} dark={dark} onPress={() => router.push(`/item/${it.id}`)} />
-                </View>
-              ))}
-            </View>
+            <>
+              <View style={styles.grid}>
+                {items.map((it) => (
+                  <View key={it.id} style={styles.gridItem}>
+                    <ItemCard item={it} dark={dark} onPress={() => router.push(`/item/${it.id}`)} />
+                  </View>
+                ))}
+              </View>
+
+              {nextCursor ? (
+                <Pressable
+                  onPress={loadMore}
+                  disabled={loadingMore}
+                  style={{
+                    marginTop: 14,
+                    paddingVertical: 13,
+                    borderRadius: theme.radius.md,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: p.border,
+                    alignItems: 'center',
+                    opacity: loadingMore ? 0.6 : 1,
+                  }}
+                >
+                  {loadingMore ? (
+                    <ActivityIndicator size="small" color={p.primary} />
+                  ) : (
+                    <Text style={{ fontSize: 13, color: moreErr ? p.danger : p.textMuted }}>
+                      {moreErr ?? '加载更多'}
+                    </Text>
+                  )}
+                </Pressable>
+              ) : null}
+            </>
           )}
         </View>
       </ScrollView>

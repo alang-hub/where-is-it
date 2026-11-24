@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -33,17 +33,22 @@ export default function StaleScreen() {
   const [days, setDays] = useState(365);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
+  const genRef = useRef(0);
 
   const load = useCallback(async (d: number) => {
+    // 快速连点「半年/一年/两年」时，只认最后一次的结果
+    const gen = ++genRef.current;
     setErr(null);
     setLoading(true);
     try {
       const r = await api.staleItems(d, 100);
+      if (gen !== genRef.current) return;
       setItems(r.items);
     } catch (e) {
+      if (gen !== genRef.current) return;
       setErr(e instanceof Error ? e.message : '加载失败');
     } finally {
-      setLoading(false);
+      if (gen === genRef.current) setLoading(false);
     }
   }, []);
 
@@ -127,7 +132,7 @@ export default function StaleScreen() {
                     {it.idle_days !== null ? (
                       <View style={[styles.badge, { backgroundColor: dark ? '#3A2A12' : '#FEF6E7' }]}>
                         <Text style={{ fontSize: 9, color: theme.color.warning, fontWeight: '600' }}>
-                          {it.idle_days > 365
+                          {it.idle_days >= 365
                             ? `${Math.floor(it.idle_days / 365)} 年没动`
                             : `${Math.floor(it.idle_days / 30)} 个月没动`}
                         </Text>

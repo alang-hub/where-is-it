@@ -1,16 +1,105 @@
 import { create } from 'zustand';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { api, getToken, clearToken, type Item, type PlaceNode } from './api';
+
+type AuthUser = { id: number; name: string; role: string };
+
+const USER_KEY = 'auth.user';
+const AI_KEY = 'auth.ai_enabled';
+
+/** 把用户资料留在本机：断网冷启动时靠它显示「谁在用」，而不是把登录态清掉 */
+async function cacheUser(user: AuthUser): Promise<void> {
+  try {
+    await AsyncStorage.setItem(USER_KEY, JSON.stringify(user));
+  } catch {
+    /* 缓存失败不影响当前会话 */
+  }
+}
+
+async function readCachedUser(): Promise<AuthUser | null> {
+  try {
+    const raw = await AsyncStorage.getItem(USER_KEY);
+    if (!raw) return null;
+    const u = JSON.parse(raw) as AuthUser;
+    return u && typeof u.id === 'number' ? u : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 启动时只给 /auth/me 6 秒。
+ *
+ * 断网冷启动如果等满 15 秒的请求超时，用户会盯着启动图干等，
+ * 而本地缓存明明已经够用了。超时后按「网络故障」处理，进离线模式；
+ * 原来的请求即使后来成功/401 了，也有 unauthorizedHandler 兜底，不会漏掉。
+ */
+function within<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const e = new Error('连接超时') as Error & { status: number };
+      e.status = 0;
+      reject(e);
+    }, ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
 
 interface AuthState {
   token: string | null;
-  user: { id: number; name: string; role: string } | null;
+  user: AuthUser | null;
   ready: boolean;
   aiEnabled: boolean;          // 用户可在设置里全局关掉 AI
   init: () => Promise<void>;
   login: (name: string, pin: string) => Promise<void>;
   register: (name: string, pin: string, code?: string) => Promise<{ isFirst: boolean }>;
   logout: () => Promise<void>;
+  setUser: (user: AuthUser) => void;
   setAiEnabled: (v: boolean) => void;
+}
+
+/**
+ * 清空本地会话：token + 离线缓存 + 待同步队列 + 登录态的本地部分。
+ *
+ * 主动退出（logout）和被动登出（401 token 失效）都必须走这里，否则会串号：
+ *   · A 账号 token 失效后 B 登录，A 的 op_queue 会被 _layout 的 sync() 推到 B 名下
+ *   · A 的缓存物品/位置继续显示在 B 的界面上
+ *
+ * 单独抽成模块级函数，是因为 401 处理器不能调 logout()——后者会再发一次
+ * api.logout()，用已失效的 token 请求会再次触发 401，形成递归。
+ */
+export async function clearLocalSession(): Promise<void> {
+  await clearToken();
+  // 图片 URL 缓存里可能有旧账号会话下拼出的地址，一起清掉
+  try {
+    const { clearPhotoUrlCache } = await import('./api');
+    clearPhotoUrlCache();
+  } catch {
+    /* 忽略 */
+  }
+  // 缓存的用户资料也要清：否则 A 退出后登录页仍显示 A 的名字
+  try {
+    await AsyncStorage.removeItem(USER_KEY);
+  } catch {
+    /* 忽略 */
+  }
+  // 退出登录必须清空本地离线缓存和待同步队列（见 offline.ts wipeCache）。
+  // 清缓存失败也不能挡住退出：token 已经清了，登录态一定要退出。
+  try {
+    const { wipeCache } = await import('./offline');
+    await wipeCache();
+  } catch {
+    /* 清缓存失败不影响退出登录本身 */
+  }
 }
 
 export const useAuth = create<AuthState>((set) => ({
@@ -20,18 +109,42 @@ export const useAuth = create<AuthState>((set) => ({
   aiEnabled: true,
 
   init: async () => {
-    const token = await getToken();
+    const [token, aiRaw] = await Promise.all([
+      getToken(),
+      AsyncStorage.getItem(AI_KEY).catch(() => null),
+    ]);
+    const aiEnabled = aiRaw !== '0';
+
     if (!token) {
-      set({ token: null, user: null, ready: true });
+      set({ token: null, user: null, ready: true, aiEnabled });
       return;
     }
+
     try {
-      const r = await api.me();
-      set({ token, user: r.user, ready: true });
-    } catch {
-      // token 失效或连不上：清掉，让用户重新登录
-      await clearToken();
-      set({ token: null, user: null, ready: true });
+      const r = await within(api.me(), 6000);
+      await cacheUser(r.user);
+      set({ token, user: r.user, ready: true, aiEnabled });
+    } catch (e) {
+      const status = (e as { status?: number })?.status;
+
+      /**
+       * 只有服务端明确说 token 无效（401）才清登录态。
+       *
+       * 之前这里不区分原因，任何错误都 clearToken：
+       * 断网冷启动 → /auth/me 连不上 → 用户被踢回登录页，
+       * 而登录页又需要网络，结果本地明明有完整缓存却什么都看不了。
+       * 这和「断网时仍能浏览已同步数据」的设计目标正好相反。
+       *
+       * 网络故障时保留 token + 上次缓存的用户资料，进入离线模式；
+       * 等联网后 401 处理器（或下一次请求）该踢再踢。
+       */
+      if (status === 401) {
+        await clearLocalSession();
+        set({ token: null, user: null, ready: true, aiEnabled });
+      } else {
+        const cached = await readCachedUser();
+        set({ token, user: cached, ready: true, aiEnabled });
+      }
     }
   },
 
@@ -39,6 +152,7 @@ export const useAuth = create<AuthState>((set) => ({
     const r = await api.login(name, pin);
     const { setToken } = await import('./api');
     await setToken(r.token);
+    await cacheUser(r.user);
     set({ token: r.token, user: r.user });
   },
 
@@ -51,17 +165,28 @@ export const useAuth = create<AuthState>((set) => ({
     const r = await api.register(name, pin, code);
     const { setToken } = await import('./api');
     await setToken(r.token);
+    await cacheUser(r.user);
     set({ token: r.token, user: r.user });
     return { isFirst: r.is_first };
   },
 
   logout: async () => {
+    // 先通知服务端撤销 token（主动退出才有意义），再清本地会话。
+    // 用 api.logout() 而不是裸 fetch，是为了复用它的超时/主备地址切换。
     await api.logout().catch(() => {});
-    await clearToken();
+    await clearLocalSession();
     set({ token: null, user: null });
   },
 
-  setAiEnabled: (v) => set({ aiEnabled: v }),
+  setUser: (user) => {
+    set({ user });
+    void cacheUser(user);
+  },
+
+  setAiEnabled: (v) => {
+    set({ aiEnabled: v });
+    AsyncStorage.setItem(AI_KEY, v ? '1' : '0').catch(() => {});
+  },
 }));
 
 /* ────────────── 位置树缓存 ────────────── */
@@ -81,6 +206,15 @@ interface PlaceState {
   refresh: () => Promise<void>;
 }
 
+/**
+ * 位置刷新的请求代号。
+ *
+ * 首页、位置页、设置页、扫码页都会各自 refresh；先发的请求可能后回来。
+ * 不加代号的话，旧响应会把新建/改名后的树覆盖回旧版本，用户看到
+ * 「刚建的房间又没了」，直到下一次刷新才恢复。
+ */
+let placeRefreshGen = 0;
+
 export const usePlaces = create<PlaceState>((set) => ({
   tree: [],
   flat: [],
@@ -88,11 +222,14 @@ export const usePlaces = create<PlaceState>((set) => ({
   lastError: null,
 
   refresh: async () => {
+    const gen = ++placeRefreshGen;
     set({ loading: true, lastError: null });
     try {
       const [t, f] = await Promise.all([api.placeTree(), api.flatPlaces()]);
+      if (gen !== placeRefreshGen) return;
       set({ tree: t.tree, flat: f.places, loading: false });
     } catch (e) {
+      if (gen !== placeRefreshGen) return;
       set({
         loading: false,
         lastError: e instanceof Error ? e.message : '加载位置失败',
@@ -241,13 +378,20 @@ export const useDraft = create<DraftState>((set, get) => ({
     recognizeGen: s.recognizeGen + 1,
   })),
 
-  reset: () => set({
+  reset: () => set((s) => ({
     drafts: [],
     photo: null,
     recognizing: false,
     aiUnavailableReason: null,
+    /**
+     * 关掉扫码页/提交完这批时，AI 识别可能还在路上。
+     * 不加代号的话，它回来仍会往刚清空的草稿里塞几条 AI 结果：
+     * 用户下次打开扫码页会看到上次那张照片留下的“幽灵草稿”，
+     * 照片本身却已经被 reset 清掉了。
+     */
+    recognizeGen: s.recognizeGen + 1,
     // 警告要在 reset 之后留给 UI 读取，所以这里不清；下一次 submit 开头清
-  }),
+  })),
 
   submit: async () => {
     // 每次提交先清掉上一次的警告，避免上次离线丢照片的提示一直挂着
@@ -257,7 +401,12 @@ export const useDraft = create<DraftState>((set, get) => ({
     const valid = drafts.filter((d) => d.name.trim());
     if (valid.length === 0) throw new Error('至少填一件东西的名称');
 
-    const payload = valid.map((d) => {
+    // 一次提交只生成一个批次幂等键：
+    // 在线请求超时后切备用地址、甚至转成离线队列，服务端都靠它认出这是同一批，
+    // 不会把同一件东西建两遍。队列里每条再带上下标，回放时能认领在线批次里的成品。
+    const requestId = `batch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+    const payload = valid.map((d, index) => {
       const isEdited =
         d.source === 'ai' && d.aiRaw && (d.aiRaw.name !== d.name.trim() || d.aiRaw.category !== d.category);
       const note = d.note.trim();
@@ -278,12 +427,19 @@ export const useDraft = create<DraftState>((set, get) => ({
           | 'ai_edited',
         ai_confidence: d.source === 'ai' ? d.confidence : undefined,
         ai_raw: d.aiRaw ? JSON.stringify(d.aiRaw) : undefined,
+        client_request_id: requestId,
+        client_item_index: index,
       };
     });
 
     // 离线时逐件入队（照片无法离线上传，提示用户）
     try {
-      const r = await api.createItems({ items: payload, place_id: placeId, photo: photo ?? undefined });
+      const r = await api.createItems({
+        items: payload,
+        place_id: placeId,
+        photo: photo ?? undefined,
+        request_id: requestId,
+      });
       get().reset();
       return r.items;
     } catch (e) {
@@ -299,9 +455,12 @@ export const useDraft = create<DraftState>((set, get) => ({
       //   - ai_raw 丢了          → 之后没法判断「AI 识别后又改过」
       //   - note 丢了            → 详细说明整条丢掉
       // 照片本来就传不了（队列是 JSON），这一点在 UI 上另有提示。
-      const { enqueueOp } = await import('./offline');
-      for (const p of payload) {
-        await enqueueOp('create_item', {
+      const { enqueueOps } = await import('./offline');
+      // 整批原子入队：中途任何一条失败都会整体回滚，避免"部分入队 + 用户重试"
+      // 造成联网后重复建单。
+      await enqueueOps(payload.map((p) => ({
+        kind: 'create_item' as const,
+        payload: {
           name: p.name,
           category: p.category,
           note: p.note,
@@ -310,8 +469,10 @@ export const useDraft = create<DraftState>((set, get) => ({
           category_source: p.category_source,
           ai_confidence: p.ai_confidence,
           ai_raw: p.ai_raw,
-        });
-      }
+          client_request_id: p.client_request_id,
+          client_item_index: p.client_item_index,
+        },
+      })));
       const { useSync } = await import('./sync');
       await useSync.getState().refreshPending();
 

@@ -1,5 +1,5 @@
 import type { DB } from '../db/index.ts';
-import { recordChange } from '../db/index.ts';
+import { recordChange, recordChanges } from '../db/index.ts';
 import { newId, now } from '../lib/id.ts';
 import { ALIVE_IN_PLACE } from './alive.ts';
 
@@ -39,6 +39,36 @@ export function validatePlaceName(raw: unknown, maxLen = 100): string {
   return t;
 }
 
+/** 位置的备注/说明：null 合法，脏类型 400 */
+export function validatePlaceNote(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') throw new HttpError(400, '位置说明必须是文字');
+  if (raw.length > 2000) throw new HttpError(400, '位置说明太长了（最多 2000 字）');
+  return raw;
+}
+
+/** 位置类型：只做类型和长度校验，保留旧数据里的自定义值 */
+export function validatePlaceKind(raw: unknown): string {
+  if (raw === undefined || raw === null) return 'container';
+  if (typeof raw !== 'string') throw new HttpError(400, '位置类型必须是文字');
+  const t = raw.trim();
+  if (!t) return 'container';
+  if (t.length > 20) throw new HttpError(400, '位置类型太长了（最多 20 字）');
+  return t;
+}
+
+/** 位置照片文件名：和物品照片同一套规则（服务端生成，单层文件名） */
+export function validatePlacePhoto(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') throw new HttpError(400, '位置照片必须是文件名');
+  const t = raw.trim();
+  if (!t) return null;
+  if (t.length > 200 || /[\\/]/.test(t) || t === '.' || t === '..') {
+    throw new HttpError(400, '位置照片文件名不合法');
+  }
+  return t;
+}
+
 /**
  * 路径缓存（单次请求内有效）
  *
@@ -70,6 +100,7 @@ export function getPlaceChain(db: DB, id: string): Place[] {
          UNION ALL
          SELECT p.id, p.parent_id, p.name, p.kind, p.photo, p.note, p.sort_order, p.created_at, p.archived_at, chain.depth + 1
          FROM places p JOIN chain ON p.id = chain.parent_id
+         WHERE chain.depth < 64
        )
        SELECT id, parent_id, name, kind, photo, note, sort_order, created_at, archived_at
        FROM chain ORDER BY depth DESC`,
@@ -190,6 +221,13 @@ export function createPlace(
   const id = newId('pl');
   const ts = now();
   const parentId = input.parent_id ?? null;
+  if (parentId !== null && typeof parentId !== 'string') {
+    throw new HttpError(400, '父位置参数不合法');
+  }
+  // kind / photo / note 都来自 JSON，类型不对时不能直接绑进 SQL
+  const kind = validatePlaceKind(input.kind);
+  const photo = validatePlacePhoto(input.photo);
+  const note = validatePlaceNote(input.note);
 
   if (parentId) {
     const parent = getPlace(db, parentId);
@@ -208,7 +246,7 @@ export function createPlace(
   db.prepare(
     `INSERT INTO places (id, parent_id, name, kind, photo, note, sort_order, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, parentId, name, input.kind ?? 'container', input.photo ?? null, input.note ?? null, 0, ts);
+  ).run(id, parentId, name, kind, photo, note, 0, ts);
   recordChange(db, 'place', id, 'upsert', ts);
   return getPlace(db, id)!;
 }
@@ -226,9 +264,16 @@ export function updatePlace(
   const existing = getPlace(db, id);
   if (!existing) throw new HttpError(404, '位置不存在');
 
+  // parent_id 可能是对象/数字；先挡住再进 SQL
+  if (patch.parent_id !== undefined && patch.parent_id !== null && typeof patch.parent_id !== 'string') {
+    throw new HttpError(400, '父位置参数不合法');
+  }
+
   const ts = now();
   let containerEventId: number | null = null;
   let affectedItems = 0;
+  // 搬迁时算过一次子树，下面补 item change 时直接复用，避免同一个递归 CTE 跑两遍
+  let subtreeIds: string[] | null = null;
 
   const movingParent = patch.parent_id !== undefined && patch.parent_id !== existing.parent_id;
 
@@ -246,7 +291,8 @@ export function updatePlace(
       }
     }
     // 先统计会跟着一起“换路径”的物品数量
-    const subtree = getSubtreeIds(db, id);
+    subtreeIds = getSubtreeIds(db, id);
+    const subtree = subtreeIds;
     const ph = subtree.map(() => '?').join(',');
     const cnt = db
       .prepare(
@@ -275,15 +321,15 @@ export function updatePlace(
   }
   if (patch.note !== undefined) {
     fields.push('note = ?');
-    vals.push(patch.note);
+    vals.push(validatePlaceNote(patch.note));
   }
   if (patch.kind !== undefined) {
     fields.push('kind = ?');
-    vals.push(patch.kind);
+    vals.push(validatePlaceKind(patch.kind));
   }
   if (patch.photo !== undefined) {
     fields.push('photo = ?');
-    vals.push(patch.photo);
+    vals.push(validatePlacePhoto(patch.photo));
   }
   if (movingParent) {
     fields.push('parent_id = ?');
@@ -306,16 +352,27 @@ export function updatePlace(
    */
   const affectsPath = patch.name !== undefined || movingParent;
   if (affectsPath) {
-    const subtreeIds = getSubtreeIds(db, id);
-    if (subtreeIds.length > 0) {
-      const ph = subtreeIds.map(() => '?').join(',');
+    subtreeIds = subtreeIds ?? getSubtreeIds(db, id);
+    const tree = subtreeIds;
+
+    // 子位置自己的 parent_id 没变，但它们的 path（家 › 旧名 › 子）变了。
+    // 只给物品发 change 不够：设置页/Web 位置列表读的是 place.path，
+    // 不刷新子位置就会一直显示旧路径。排除自身，避免和上面那条重复。
+    const children = tree.filter((x) => x !== id);
+    if (children.length > 0) {
+      recordChanges(db, 'place', children, 'upsert', ts);
+    }
+
+    if (tree.length > 0) {
+      const ph = tree.map(() => '?').join(',');
       const affected = db
         .prepare(
           `SELECT ic.item_id FROM item_current ic
            WHERE ic.place_id IN (${ph}) AND ${ALIVE_IN_PLACE('ic')}`,
         )
-        .all(...subtreeIds) as { item_id: string }[];
-      for (const a of affected) recordChange(db, 'item', a.item_id, 'upsert', ts);
+        .all(...tree) as { item_id: string }[];
+      // 整柜搬迁：500 件物品也只写 1 批 changes、清 1 次问答缓存
+      recordChanges(db, 'item', affected.map((a) => a.item_id), 'upsert', ts);
     }
   }
 

@@ -3,10 +3,10 @@ import React, { useEffect, useState } from 'react';
 import { Stack, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
-import { useAuth } from './src/store';
+import { useAuth, clearLocalSession } from './src/store';
 import { useSync } from './src/sync';
 import { rescheduleLendReminders } from './src/notifications';
-import { setUnauthorizedHandler, clearToken } from './src/api';
+import { setUnauthorizedHandler } from './src/api';
 
 /**
  * 启动图要一直显示到认证状态读完为止。
@@ -35,7 +35,11 @@ export default function RootLayout() {
   // 这里统一清掉本地登录态并回登录页，而不是让每个页面各弹一次错还卡在已登录态。
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      clearToken().catch(() => {});
+      // 必须清干净缓存和离线队列，不能只清 token：
+      // 否则下一个账号登录时，上一个账号的待同步操作会被推到他名下（串号）。
+      // 用 clearLocalSession 而不是 logout()：后者会再发 api.logout()，
+      // 用失效 token 请求会再次触发 401 → 递归。
+      clearLocalSession().catch(() => {});
       useAuth.setState({ token: null, user: null });
       router.replace('/login');
     });

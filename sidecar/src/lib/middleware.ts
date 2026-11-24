@@ -39,11 +39,11 @@ export async function authMiddleware(c: Context<AppEnv>, next: Next) {
 
   const row = db
     .prepare(
-      `SELECT u.id, u.name, u.role, t.expires_at
+      `SELECT u.id, u.name, u.role, t.expires_at, t.last_seen
        FROM tokens t JOIN users u ON u.id = t.user_id
        WHERE t.token_hash = ?`,
     )
-    .get(hash) as (AuthUser & { expires_at: number }) | undefined;
+    .get(hash) as (AuthUser & { expires_at: number; last_seen: number }) | undefined;
 
   if (!row) {
     return c.json({ error: '登录已失效，请重新登录' }, 401);
@@ -57,15 +57,22 @@ export async function authMiddleware(c: Context<AppEnv>, next: Next) {
     return c.json({ error: '登录已过期，请重新登录' }, 401);
   }
 
-  // 滑动续期：只在剩余不足阈值时才写库
-  if (row.expires_at - ts < TOKEN_RENEW_THRESHOLD_MS) {
-    db.prepare('UPDATE tokens SET last_seen = ?, expires_at = ? WHERE token_hash = ?').run(
-      ts,
-      ts + TOKEN_TTL_MS,
-      hash,
-    );
-  } else {
-    db.prepare('UPDATE tokens SET last_seen = ? WHERE token_hash = ?').run(ts, hash);
+  // 滑动续期：只在剩余不足阈值时才改 expires_at
+  const needsRenew = row.expires_at - ts < TOKEN_RENEW_THRESHOLD_MS;
+  // last_seen 只做「最近活跃时间」的粗粒度统计，不必每个请求都写。
+  // SQLite 是单写锁，App 轮询/多设备并发时每个请求一次 UPDATE 会成为瓶颈。
+  // 5 分钟内重复请求直接跳过写库；真要续期时也顺带刷新 last_seen。
+  const LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
+  if (needsRenew || ts - row.last_seen >= LAST_SEEN_THROTTLE_MS) {
+    if (needsRenew) {
+      db.prepare('UPDATE tokens SET last_seen = ?, expires_at = ? WHERE token_hash = ?').run(
+        ts,
+        ts + TOKEN_TTL_MS,
+        hash,
+      );
+    } else {
+      db.prepare('UPDATE tokens SET last_seen = ? WHERE token_hash = ?').run(ts, hash);
+    }
   }
 
   c.set('user', { id: row.id, name: row.name, role: row.role });

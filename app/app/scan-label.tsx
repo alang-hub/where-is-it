@@ -79,6 +79,8 @@ export default function ScanLabelScreen() {
   );
 
   async function submitManual() {
+    if (handling) return;
+    setErr(null);
     const placeId = await resolvePlaceId(manual);
     if (!placeId) {
       setErr('短码格式不对，应该是 8-20 位字母数字');
@@ -111,9 +113,48 @@ export default function ScanLabelScreen() {
           扫贴纸需要相机
         </Text>
         <Text style={{ fontSize: 14, color: p.textMuted, textAlign: 'center', marginTop: 8, lineHeight: 21 }}>
-          也可以用下方的短码手动输入。
+          没有相机权限也能用：输入贴纸下方的短码，一样能打开这个位置。
         </Text>
         <PrimaryButton label="去授权" onPress={requestPermission} dark={dark} style={{ marginTop: 22, paddingHorizontal: 40 }} />
+
+        {/* 之前这里只画了「去授权 / 返回」，文案却说可以用下方短码——
+            相机被拒的用户根本找不到输入框，等于没有降级方案。 */}
+        <View style={{ flexDirection: 'row', gap: 8, marginTop: 18, width: '100%' }}>
+          <View
+            style={{
+              flex: 1,
+              height: 46,
+              borderRadius: theme.radius.md,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: p.border,
+              backgroundColor: p.card,
+              justifyContent: 'center',
+              paddingHorizontal: 13,
+            }}
+          >
+            <ManualInput value={manual} onChange={setManual} onSubmit={submitManual} light />
+          </View>
+          <Pressable
+            onPress={submitManual}
+            disabled={handling}
+            style={({ pressed }) => [
+              {
+                height: 46,
+                paddingHorizontal: 20,
+                borderRadius: theme.radius.md,
+                backgroundColor: p.primary,
+                alignItems: 'center',
+                justifyContent: 'center',
+                opacity: pressed || handling ? 0.75 : 1,
+              },
+            ]}
+          >
+            <Text style={{ color: '#FFF', fontSize: 14, fontWeight: '600' }}>打开</Text>
+          </Pressable>
+        </View>
+        {err ? (
+          <Text style={{ color: p.danger, fontSize: 12, marginTop: 10, textAlign: 'center' }}>{err}</Text>
+        ) : null}
         <GhostButton label="返回" onPress={() => router.back()} dark={dark} style={{ marginTop: 12 }} />
       </SafeAreaView>
     );
@@ -188,22 +229,24 @@ function ManualInput({
   value,
   onChange,
   onSubmit,
+  light = false,
 }: {
   value: string;
   onChange: (v: string) => void;
   onSubmit: () => void;
+  light?: boolean;
 }) {
   return (
     <TextInput
       value={value}
       onChangeText={onChange}
       placeholder="输入短码，如 dnxbz3d9q6pf"
-      placeholderTextColor="rgba(255,255,255,0.4)"
+      placeholderTextColor={light ? theme.color.textMuted : 'rgba(255,255,255,0.4)'}
       autoCapitalize="none"
       autoCorrect={false}
       returnKeyType="go"
       onSubmitEditing={onSubmit}
-      style={{ color: '#FFF', fontSize: 13, paddingVertical: 0 }}
+      style={{ color: light ? theme.color.text : '#FFF', fontSize: 13, paddingVertical: 0 }}
     />
   );
 }

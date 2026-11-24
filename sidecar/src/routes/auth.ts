@@ -23,7 +23,7 @@ import { hashPin, verifyPin, newToken, hashToken, TOKEN_TTL_MS } from '../lib/au
 import { now } from '../lib/id.ts';
 import { checkLoginAllowed, recordLoginFailure, clearLoginFailures } from '../lib/ratelimit.ts';
 import { deleteUser } from '../lib/users.ts';
-import { trimmed } from '../lib/params.ts';
+import { trimmed, readJsonObject } from '../lib/params.ts';
 
 const routes = new Hono<AppEnv>();
 
@@ -77,8 +77,13 @@ function clientIp(c: { req: { header: (n: string) => string | undefined } }): st
   if ((process.env.TRUST_PROXY ?? '').trim() === '1') {
     const xff = c.req.header('x-forwarded-for');
     if (xff) {
-      const first = xff.split(',')[0]?.trim();
-      if (first) return first;
+      // 取**最后一段**：反向代理（如 Caddy/Nginx）会把真正的对端 IP
+      // 追加到客户端自带的 XFF 后面，形成 "<客户端伪造值>, <真实IP>"。
+      // 取第一段等于客户端自己说了算，换个假 IP 就得到一个新限流桶 → 可无限撞 PIN。
+      // 取最后一段才是「离本服务最近的那一跳代理写入的地址」。
+      const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+      const last = parts[parts.length - 1];
+      if (last) return last;
     }
     const real = c.req.header('x-real-ip')?.trim();
     if (real) return real;
@@ -132,7 +137,7 @@ routes.get('/status', (c) => {
  */
 routes.post('/register', async (c) => {
   const db = c.get('db');
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readJsonObject(c.req)) as {
     name?: string;
     pin?: string;
     code?: string;
@@ -211,12 +216,14 @@ routes.post('/setup', async (c) => {
   if (userCount(db) > 0) {
     return c.json({ error: '系统已初始化，请直接登录' }, 400);
   }
-  const body = (await c.req.json().catch(() => ({}))) as { name?: string; pin?: string };
+  const body = (await readJsonObject(c.req)) as { name?: string; pin?: string };
   const name = trimmed(body.name);
   const pin = trimmed(body.pin);
   if (!name) return c.json({ error: '请填写名字' }, 400);
   if (name.length > 30) return c.json({ error: '名字太长了' }, 400);
-  if (!pin || pin.length < 4) return c.json({ error: '密码至少 4 位' }, 400);
+  // 和 /register 统一为至少 6 位：这个兼容端点曾在「统一密码规则」时被漏改，
+  // 留着 4 位弱口令等于开了一个后门（且同样没有邀请码/限流）。
+  if (!pin || pin.length < 6) return c.json({ error: '密码至少 6 位' }, 400);
   if (pin.length > 64) return c.json({ error: '密码太长了' }, 400);
 
   const ts = now();
@@ -235,7 +242,7 @@ routes.post('/setup', async (c) => {
 /** 登录 */
 routes.post('/login', async (c) => {
   const db = c.get('db');
-  const body = (await c.req.json().catch(() => ({}))) as { name?: string; pin?: string };
+  const body = (await readJsonObject(c.req)) as { name?: string; pin?: string };
   const name = trimmed(body.name);
   const pin = trimmed(body.pin);
   const ip = clientIp(c);
@@ -307,7 +314,7 @@ routes.get('/me', authMiddleware, (c) => c.json({ user: c.get('user') }));
 routes.patch('/me', authMiddleware, async (c) => {
   const db = c.get('db');
   const me = c.get('user');
-  const body = (await c.req.json().catch(() => ({}))) as { name?: string };
+  const body = (await readJsonObject(c.req)) as { name?: string };
   const name = trimmed(body.name);
 
   if (!name) return c.json({ error: '昵称不能为空' }, 400);
@@ -350,7 +357,7 @@ routes.delete('/users/:id', authMiddleware, ownerOnly, (c) => {
 routes.post('/change-pin', authMiddleware, async (c) => {
   const db = c.get('db');
   const user = c.get('user');
-  const body = (await c.req.json().catch(() => ({}))) as { old_pin?: string; new_pin?: string };
+  const body = (await readJsonObject(c.req)) as { old_pin?: string; new_pin?: string };
 
   const oldPin = trimmed(body.old_pin);
   const newPin = trimmed(body.new_pin);

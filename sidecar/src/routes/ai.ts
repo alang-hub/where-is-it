@@ -13,11 +13,28 @@ import {
 } from '../lib/ai.ts';
 import { search, fallbackSuggestions, type Hit } from '../lib/search.ts';
 import { sha256 } from '../lib/auth.ts';
-import { trimmed } from '../lib/params.ts';
+import { ITEM_ALIVE_SUBQ } from '../lib/alive.ts';
+import { trimmed, readJsonObject } from '../lib/params.ts';
 import { now } from '../lib/id.ts';
 
 const routes = new Hono<AppEnv>();
 routes.use('*', authMiddleware);
+
+/**
+ * 问答缓存里的 payload 是服务端自己写进去的 JSON，但数据库可能被外部工具
+ * 改坏、旧版本也可能写过别的结构。直接 JSON.parse 会让一次脏缓存把整个
+ * AI 接口变成 500；这里统一校验成对象，坏数据返回 null 并让调用方删掉重算。
+ */
+function parseCachedPayload(raw: string): Record<string, unknown> | null {
+  try {
+    const value = JSON.parse(raw) as unknown;
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 图片识别。
@@ -47,7 +64,10 @@ routes.post('/ai/recognize', async (c) => {
     .prepare('SELECT payload FROM ask_cache WHERE q_hash = ?')
     .get(`rec:${imgHash}`) as { payload: string } | undefined;
   if (cached) {
-    return c.json({ ...JSON.parse(cached.payload), cached: true });
+    const payload = parseCachedPayload(cached.payload);
+    if (payload) return c.json({ ...payload, cached: true });
+    // 脏缓存删掉重算，否则这张图永远 500
+    db.prepare('DELETE FROM ask_cache WHERE q_hash = ?').run(`rec:${imgHash}`);
   }
 
   const quota = checkDailyQuota(db, cfg.dailyLimit);
@@ -91,20 +111,26 @@ routes.post('/ai/recognize', async (c) => {
 routes.post('/ai/ask', async (c) => {
   const db = c.get('db');
   const cfg = loadAiConfig();
-  const body = (await c.req.json().catch(() => ({}))) as { q?: string };
+  const body = (await readJsonObject(c.req)) as { q?: string };
   // trimmed 会挡住「q 传了数字/对象」这类类型错误：
   // 直接 body.q?.trim() 在 q=123 时是 TypeError → 500，
   // 而不是一句看得懂的 400。
   const question = trimmed(body.q);
 
   if (!question) return c.json({ error: '请说你想找什么' }, 400);
+  // 和 /ai/chat 统一长度上限：超长问题会进 LLM prompt 和缓存键，
+  // 白白烧掉每日配额，还可能把缓存表撑大。有配额兜底所以危害有限，
+  // 但两条同类接口规则应当一致。
+  if (question.length > 500) return c.json({ error: '这句话太长了' }, 400);
 
   const qHash = `ask:${sha256(question.toLowerCase())}`;
   const cached = db.prepare('SELECT payload FROM ask_cache WHERE q_hash = ?').get(qHash) as
     | { payload: string }
     | undefined;
   if (cached) {
-    return c.json({ ...JSON.parse(cached.payload), cached: true });
+    const payload = parseCachedPayload(cached.payload);
+    if (payload) return c.json({ ...payload, cached: true });
+    db.prepare('DELETE FROM ask_cache WHERE q_hash = ?').run(qHash);
   }
 
   const quota = checkDailyQuota(db, cfg.dailyLimit);
@@ -199,7 +225,7 @@ routes.post('/ai/chat', async (c) => {
   const db = c.get('db');
   const cfg = loadAiConfig();
 
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readJsonObject(c.req)) as {
     q?: string;
     history?: { role?: string; content?: string }[];
   };
@@ -293,10 +319,16 @@ routes.post('/ai/chat', async (c) => {
 routes.get('/ai/stats', ownerOnly, (c) => {
   const db = c.get('db');
 
-  const total = db.prepare('SELECT COUNT(*) AS c FROM items WHERE deleted_at IS NULL').get() as { c: number };
+  // 统计口径必须和 /api/stats、搜索一致：已丢弃的物品虽然还在库里
+  // （历史要能查），但不该再算进「AI 准确率」的分母。
+  const total = db
+    .prepare(`SELECT COUNT(*) AS c FROM items i WHERE i.deleted_at IS NULL AND ${ITEM_ALIVE_SUBQ('i')}`)
+    .get() as { c: number };
   const bySource = db
     .prepare(
-      `SELECT name_source, COUNT(*) AS c FROM items WHERE deleted_at IS NULL GROUP BY name_source`,
+      `SELECT name_source, COUNT(*) AS c FROM items i
+       WHERE i.deleted_at IS NULL AND ${ITEM_ALIVE_SUBQ('i')}
+       GROUP BY name_source`,
     )
     .all() as { name_source: string; c: number }[];
 

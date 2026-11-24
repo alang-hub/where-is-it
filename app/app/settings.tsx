@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -73,8 +73,9 @@ export default function SettingsScreen() {
     setNickBusy(true);
     try {
       const r = await api.renameMe(n);
-      // store 里的 user 也要跟着变，否则别的页面还显示旧名字
-      useAuth.setState({ user: r.user });
+      // store 里的 user 也要跟着变，否则别的页面还显示旧名字；
+      // 同时写回本地缓存，断网冷启动时显示的是新名字
+      useAuth.getState().setUser(r.user);
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setNickOpen(false);
     } catch (e) {
@@ -87,7 +88,7 @@ export default function SettingsScreen() {
   function confirmClearCache() {
     Alert.alert(
       '清理本地缓存？',
-      '只清这台手机上存的离线副本，NAS 上的记录一张都不会少。清理后离线时看不到内容，联网会自动重新下载。',
+      '只清这台手机上存的离线副本和同步游标，NAS 上的记录一张都不会少。还没补发的离线改动会保留，联网后继续自动同步。清理后离线时看不到内容，联网会自动重新下载。',
       [
         { text: '取消', style: 'cancel' },
         {
@@ -144,19 +145,28 @@ export default function SettingsScreen() {
     );
   }
 
+  const loadGen = useRef(0);
   const load = useCallback(async () => {
+    // 快速进出设置页多次时，只认最后一次加载的结果
+    const gen = ++loadGen.current;
     try {
       const [s, l, cfg] = await Promise.all([
         api.stats(),
         api.openLends(),
         getServerConfig(),
       ]);
+      if (gen !== loadGen.current) return;
       setStats(s);
       setLends(l.lends);
       setPrimary(cfg.primary);
       setFallback(cfg.fallback);
       if (user?.role === 'owner') {
-        api.aiStats().then(setAiStats).catch(() => {});
+        api.aiStats()
+          .then((v) => { if (gen === loadGen.current) setAiStats(v); })
+          .catch(() => {});
+      } else {
+        // 从 owner 降级（或换账号）后，旧的 owner AI 统计不能继续挂在页面上
+        setAiStats(null);
       }
     } catch {
       /* 设置页拉不到数据不阻塞使用 */
@@ -166,10 +176,19 @@ export default function SettingsScreen() {
   useFocusEffect(
     useCallback(() => {
       load();
-    }, [load]),
+      // 设置页的「添加房间」依赖位置树。用户可能冷启动后直接进设置，
+      // 首页还没 load 过，flat 是空的，添加按钮就会点了没反应。
+      if (flat.length === 0) void refreshPlaces().catch(() => {});
+    }, [load, flat.length, refreshPlaces]),
   );
 
   async function saveServer() {
+    // 允许空地址会把整个 App 变成“所有请求都发往空字符串”，
+    // 下一次登录会看到误导性的「名字或密码不对」。这里当场拦住。
+    if (!primary.trim()) {
+      Alert.alert('地址不能空', '至少填一个服务器地址，比如 http://192.168.6.66:8090。');
+      return;
+    }
     await setServerConfig(primary, fallback);
     setServerOpen(false);
     Alert.alert('已保存', '地址切换即刻生效。');
@@ -178,7 +197,13 @@ export default function SettingsScreen() {
 
   async function addRoom() {
     const root = flat.find((f) => !f.parent_id);
-    if (!newRoom.trim() || !root) return;
+    if (!newRoom.trim()) return;
+    if (!root) {
+      // 之前这里直接 return，按钮看起来「点了没反应」。
+      // 位置树还没加载到就明确告诉用户，而不是吞掉输入。
+      Alert.alert('还没加载到位置', '下拉刷新首页或稍后再试一次。');
+      return;
+    }
     setBusy(true);
     try {
       await api.createPlace({ parent_id: root.id, name: newRoom.trim(), kind: 'room' });
@@ -283,13 +308,17 @@ export default function SettingsScreen() {
 
             <Pressable
               onPress={async () => {
-                const r = await rescheduleLendReminders();
-                Alert.alert(
-                  '提醒已重排',
-                  r.scheduled > 0
-                    ? `已排好 ${r.scheduled} 条提醒${r.overdue > 0 ? `，其中 ${r.overdue} 件已超期` : ''}。\n\n提醒是本地通知：不用联网也会弹，但需要你偶尔打开 App 重新排期。`
-                    : '目前没有需要提醒的借出。',
-                );
+                try {
+                  const r = await rescheduleLendReminders();
+                  Alert.alert(
+                    '提醒已重排',
+                    r.scheduled > 0
+                      ? `已排好 ${r.scheduled} 条提醒${r.overdue > 0 ? `，其中 ${r.overdue} 件已超期` : ''}。\n\n提醒是本地通知：不用联网也会弹，但需要你偶尔打开 App 重新排期。`
+                      : '目前没有需要提醒的借出。',
+                  );
+                } catch (e) {
+                  Alert.alert('排不了提醒', e instanceof Error ? e.message : '未知错误');
+                }
               }}
               style={({ pressed }) => ({ padding: 14, opacity: pressed ? 0.6 : 1 })}
             >
@@ -501,7 +530,7 @@ export default function SettingsScreen() {
               <Text style={{ fontSize: 14, color: p.text }}>清理本地缓存</Text>
               <Text style={{ fontSize: 11, color: p.textMuted, marginTop: 3, lineHeight: 17 }}>
                 手机里存的是离线看的副本。清掉不影响 NAS 上的数据，
-                离线也能看的内容会在联网后重新下载。
+                还没补发的离线改动会保留；离线也能看的内容会在联网后重新下载。
               </Text>
             </Pressable>
           </View>

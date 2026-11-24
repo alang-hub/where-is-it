@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -66,6 +66,8 @@ export default function AddTextScreen() {
   const [catPickerFor, setCatPickerFor] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  /** 提交锁：setBusy 是异步 state，连点两下会在同一渲染批次里都放行 */
+  const submitLock = useRef(false);
 
   useEffect(() => {
     refreshPlaces().finally(() => setLoaded(true));
@@ -73,7 +75,11 @@ export default function AddTextScreen() {
 
   // 默认位置：优先用传进来的，其次上次用的，最后第一个非根位置
   useEffect(() => {
-    if (placeId || !loaded || flat.length === 0) return;
+    if (!loaded || flat.length === 0) return;
+    // 传进来的 place_id 可能已经被删了（从旧深链/旧页面进来），
+    // 不能因为 placeId 非空就永远跳过兜底，否则提交会一直打向一个不存在的位置。
+    if (placeId && flat.some((f) => f.id === placeId)) return;
+
     let alive = true;
     (async () => {
       const saved = await AsyncStorage.getItem(LAST_PLACE_KEY);
@@ -131,8 +137,10 @@ export default function AddTextScreen() {
   const currentPlace = flat.find((f) => f.id === placeId);
 
   async function submit() {
-    if (!placeId) {
-      Alert.alert('还没选位置', '先选一个放在哪里。');
+    if (submitLock.current) return;
+    if (!placeId || !flat.some((f) => f.id === placeId)) {
+      Alert.alert('位置已失效', '这个位置可能被删掉了，请重新选一个再入库。');
+      setPlacePickerOpen(true);
       return;
     }
     if (validRows.length === 0) {
@@ -140,33 +148,80 @@ export default function AddTextScreen() {
       return;
     }
 
+    const count = validRows.length;
+    // 一次提交一个批次幂等键：在线请求超时/切备用地址时服务端据此去重；
+    // 如果请求实际上已经成功、只是响应丢了，转进离线队列后也能凭它认领已建的物品。
+    const requestId = `text-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const payload = validRows.map((r, index) => ({
+      name: r.name.trim(),
+      category: r.category,
+      note: r.note.trim() ? r.note.trim() : null,
+      name_source: 'manual',
+      category_source: 'manual',
+      client_request_id: requestId,
+      client_item_index: index,
+    }));
+
+    submitLock.current = true;
     setBusy(true);
     try {
-      await api.createItems({
-        items: validRows.map((r) => ({
-          name: r.name.trim(),
-          category: r.category,
-          // 详细说明之前在这里被丢掉了：界面收了一行「备注（可选）」，
-          // 提交时没带上，用户写的东西直接消失。
-          // 而且它参与检索（FTS + 模糊匹配），不存进去等于搜不到。
-          note: r.note.trim() ? r.note.trim() : null,
-          name_source: 'manual',
-          category_source: 'manual',
-        })),
-        place_id: placeId,
-      });
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      try {
+        await api.createItems({
+          items: payload,
+          place_id: placeId,
+          request_id: requestId,
+        });
+        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
 
-      // 连续录入：清空但保留位置，方便接着记下一批
-      setRows([newRow()]);
-      Alert.alert('记下了', `已把 ${validRows.length} 件放进「${currentPlace?.path ?? ''}」。`, [
-        { text: '继续记', style: 'default' },
-        { text: '回首页', onPress: () => router.back() },
-      ]);
+        // 连续录入：清空但保留位置，方便接着记下一批
+        setRows([newRow()]);
+        Alert.alert('记下了', `已把 ${count} 件放进「${currentPlace?.path ?? ''}」。`, [
+          { text: '继续记', style: 'default' },
+          { text: '回首页', onPress: () => router.back() },
+        ]);
+        return;
+      } catch (e) {
+        const { isNetworkError } = await import('./src/sync');
+        if (!isNetworkError(e)) throw e;
+
+        // 断网：文字录入和拍照录入一样，必须能进本地队列，
+        // 不能只弹一句「没存上」让用户重打一遍。
+        const { enqueueOps } = await import('./src/offline');
+        await enqueueOps(
+          payload.map((p) => ({
+            kind: 'create_item' as const,
+            payload: {
+              name: p.name,
+              category: p.category,
+              note: p.note,
+              place_id: placeId,
+              name_source: p.name_source,
+              category_source: p.category_source,
+              client_request_id: p.client_request_id,
+              client_item_index: p.client_item_index,
+            },
+          })),
+        );
+        const { useSync } = await import('./src/sync');
+        await useSync.getState().refreshPending();
+
+        setRows([newRow()]);
+        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+        Alert.alert(
+          '已记下了',
+          `现在连不上服务器，这 ${count} 件已经存到本机，联网后会自动同步。`,
+          [
+            { text: '继续记', style: 'default' },
+            { text: '回首页', onPress: () => router.back() },
+          ],
+        );
+        return;
+      }
     } catch (e) {
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
       Alert.alert('没存上', e instanceof Error ? e.message : '未知错误');
     } finally {
+      submitLock.current = false;
       setBusy(false);
     }
   }
@@ -181,7 +236,9 @@ export default function AddTextScreen() {
         <Text style={{ fontSize: 17, fontWeight: '600', color: p.text, marginLeft: 6 }}>手动记一笔</Text>
         <View style={{ flex: 1 }} />
         <Pressable
-          onPress={() => router.replace('/scan')}
+          onPress={() =>
+            router.replace(placeId ? { pathname: '/scan', params: { place_id: placeId } } : '/scan')
+          }
           hitSlop={10}
           style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1, flexDirection: 'row', alignItems: 'center' })}
         >
