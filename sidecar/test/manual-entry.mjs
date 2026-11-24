@@ -28,9 +28,20 @@ async function call(method, path, body) {
   return { status: res.status, body: json };
 }
 
-const login = await call('POST', '/auth/login', { name: '管理员', pin: '1234' });
-TOKEN = login.body.token;
-if (!TOKEN) { console.error('登录失败'); process.exit(1); }
+/**
+ * 自建账号：早期这里写死 { name: '管理员', pin: '1234' }，
+ * 依赖外面先手动建好账号。密码规则改成至少 6 位之后
+ * 它就永远登不进去，整个脚本直接 exit(1)——等于从来没跑过。
+ */
+async function ensureAccount(name, pin) {
+  const login = await call('POST', '/auth/login', { name, pin });
+  if (login.body?.token) return login.body.token;
+  const reg = await call('POST', '/auth/register', { name, pin });
+  return reg.body?.token;
+}
+
+TOKEN = await ensureAccount('管理员', 'admin123456');
+if (!TOKEN) { console.error('登录失败（注册也没成功）'); process.exit(1); }
 
 console.log('\n═══ 纯文字录入 ═══');
 

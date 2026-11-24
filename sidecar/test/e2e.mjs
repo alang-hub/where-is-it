@@ -29,11 +29,31 @@ async function api(method, path, body, isForm) {
   return { status: res.status, body: json };
 }
 
+/**
+ * 保证账号存在：先试登录，不行就注册。
+ *
+ * 早期这些脚本依赖「外面先手动建好 管理员/1234」，
+ * 密码规则改成至少 6 位之后就永远登不进去 —— 脚本在第 1 步
+ * 直接 return，后面所有断言都没执行，"测试全过" 因此毫无意义。
+ *
+ * 现在脚本自带前置条件，空库也能跑。
+ */
+async function ensureAccount(post, name, pin) {
+  const login = await post('/api/auth/login', { name, pin });
+  const body = login.body ?? login.json ?? {};
+  if (body.token) return body;
+
+  const reg = await post('/api/auth/register', { name, pin });
+  const rbody = reg.body ?? reg.json ?? {};
+  if (rbody.token) return rbody;
+  return body;
+}
+
 async function main() {
   section('1. 登录');
-  const login = await api('POST', '/api/auth/login', { name: '管理员', pin: '1234' });
-  if (login.body.token) { TOKEN = login.body.token; ok('登录成功'); }
-  else { bad('登录失败', JSON.stringify(login.body)); return; }
+  const login = await ensureAccount((p, b) => api('POST', p, b), '管理员', 'admin123456');
+  if (login.token) { TOKEN = login.token; ok('登录成功'); }
+  else { bad('登录失败', JSON.stringify(login)); return; }
 
   section('2. 位置树');
   const tree = await api('GET', '/api/places');

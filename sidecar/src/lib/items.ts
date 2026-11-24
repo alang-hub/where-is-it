@@ -148,16 +148,10 @@ function loadOpenLends(db: DB, itemIds: string[]): Map<string, string> {
  *  - last_type != 'discard'：没被标记丢弃
  *
  * 之前这两个判断散落在各处，导致「位置里的计数不含丢弃物品，
- * 但列表和搜索仍然显示」的不一致。统一到这里，改一处即可。
+ * 但列表和搜索仍然显示」的不一致。统一到 alive.ts，改一处即可。
  */
-export const ITEM_ALIVE = `(i.deleted_at IS NULL AND COALESCE(ic.last_type, '') != 'discard')`;
-
-/** 用于不带 item_current 别名的查询（子查询形式） */
-export const ITEM_ALIVE_SUBQ = (alias = 'i') =>
-  `(${alias}.deleted_at IS NULL AND NOT EXISTS (
-     SELECT 1 FROM item_current ic2
-     WHERE ic2.item_id = ${alias}.id AND ic2.last_type = 'discard'
-   ))`;
+import { ITEM_ALIVE, ALIVE_IN_PLACE, ITEM_ALIVE_SUBQ } from './alive.ts';
+export { ITEM_ALIVE, ITEM_ALIVE_SUBQ, ALIVE_IN_PLACE };
 
 const ITEM_SELECT = `
   SELECT i.*, ic.place_id, ic.last_type, ic.last_at, u.name AS creator_name
@@ -192,7 +186,27 @@ export interface CreateItemInput {
 const MAX_NAME_LEN = 200;
 const MAX_NOTE_LEN = 2000;
 
-export function validateName(name: string, label = '名称'): string {
+/**
+ * 名称校验
+ *
+ * 参数类型写成 unknown 而不是 string：调用方是 JSON 请求体，
+ * 里面装什么都可能。写成 string 只是让 TypeScript 闭嘴，
+ * 运行时该是什么还是什么——传进来数字就是数字，
+ * `123.trim()` 直接 TypeError → 500「服务器内部错误」。
+ *
+ * 校验函数是最后一道防线，它必须自己挡住类型问题，
+ * 而不是信任上游的 `as { name?: string }` 断言。
+ */
+export function validateName(name: unknown, label = '名称'): string {
+  // 缺失和类型错是两件事，分开报：
+  // 「没填」用户能自己补，而「类型不对」是客户端 bug，
+  // 两者混成一句「必须是文字」会让人以为是自己输入的问题。
+  if (name === undefined || name === null) {
+    throw new HttpError(400, `${label}不能为空`);
+  }
+  if (typeof name !== 'string') {
+    throw new HttpError(400, `${label}必须是文字`);
+  }
   const t = name.trim();
   if (!t) throw new HttpError(400, `${label}不能为空`);
   if (t.length > MAX_NAME_LEN) {
@@ -201,8 +215,11 @@ export function validateName(name: string, label = '名称'): string {
   return t;
 }
 
-export function validateNote(note: string | null | undefined): string | null {
+export function validateNote(note: unknown): string | null {
   if (note === null || note === undefined) return null;
+  if (typeof note !== 'string') {
+    throw new HttpError(400, '备注必须是文字');
+  }
   if (note.length > MAX_NOTE_LEN) {
     throw new HttpError(400, `备注太长了（最多 ${MAX_NOTE_LEN} 字）`);
   }
@@ -211,7 +228,7 @@ export function validateNote(note: string | null | undefined): string | null {
 
 /** 新建物品并写入首条 place 事件 */
 export function createItem(db: DB, input: CreateItemInput): ItemWithLocation {
-  const name = validateName(input.name ?? '', '物品名称');
+  const name = validateName(input.name, '物品名称');
 
   if (input.place_id) {
     const place = db.prepare('SELECT id, archived_at FROM places WHERE id = ?').get(input.place_id) as
@@ -382,10 +399,27 @@ export function appendEvent(
   const item = db.prepare('SELECT * FROM items WHERE id = ? AND deleted_at IS NULL').get(itemId) as Item | undefined;
   if (!item) throw new HttpError(404, '物品不存在');
 
-  const cur = db.prepare('SELECT place_id FROM item_current WHERE item_id = ?').get(itemId) as
-    | { place_id: string | null }
+  const cur = db.prepare('SELECT place_id, last_type FROM item_current WHERE item_id = ?').get(itemId) as
+    | { place_id: string | null; last_type: string | null }
     | undefined;
   const fromPlace = cur?.place_id ?? null;
+
+  /**
+   * 已丢弃的东西不能再被搬运或借出。
+   *
+   * 丢弃在列表、搜索、位置计数里都已经不可见了，
+   * 但它仍然留在库里（历史要能查）。之前这里不看 last_type，
+   * 于是会出现很荒诞的状态：
+   *   · 一件扔掉的坏数据线还能被「移到卧室」
+   *   · 还能被借给妈妈，然后出现在「借出未还」清单里催你还
+   *
+   * 唯一允许的后续操作是 found（找回来了），
+   * 它会把状态改回正常，之后一切照旧。
+   */
+  const discarded = cur?.last_type === 'discard';
+  if (discarded && type !== 'found') {
+    throw new HttpError(400, '这件东西已经标记丢弃了，先「找回来」再操作');
+  }
 
   if (opts.to_place) {
     const place = db.prepare('SELECT id, archived_at FROM places WHERE id = ?').get(opts.to_place) as
@@ -442,6 +476,19 @@ export function lendItem(
   const item = db.prepare('SELECT * FROM items WHERE id = ? AND deleted_at IS NULL').get(itemId) as Item | undefined;
   if (!item) throw new HttpError(404, '物品不存在');
 
+  // 已丢弃的东西不该出现在「借出未还」清单里被人追着要回来
+  const state = db.prepare('SELECT last_type FROM item_current WHERE item_id = ?').get(itemId) as
+    | { last_type: string | null }
+    | undefined;
+  if (state?.last_type === 'discard') {
+    throw new HttpError(400, '这件东西已经标记丢弃了，不能借出');
+  }
+
+  // 借出前把名字也校验一遍：to_person 来自请求体，可能是数字
+  if (typeof input.to_person !== 'string' || !input.to_person.trim()) {
+    throw new HttpError(400, '请填写借给谁');
+  }
+
   const open = db
     .prepare('SELECT id FROM lends WHERE item_id = ? AND returned_at IS NULL LIMIT 1')
     .get(itemId);
@@ -493,7 +540,15 @@ export function getOpenLends(db: DB): {
       `SELECT l.id AS lend_id, l.item_id, i.name AS item_name, i.thumb,
               l.to_person, l.out_at, l.due_at
        FROM lends l JOIN items i ON i.id = l.item_id
-       WHERE l.returned_at IS NULL AND i.deleted_at IS NULL
+       WHERE l.returned_at IS NULL
+         AND i.deleted_at IS NULL
+         -- 已标记丢弃的东西不该继续挂在「借出未还」里催你还。
+         -- 典型场景：东西借出去，回来发现坏了，标记丢弃——
+         -- 之前这条会永远留在这个清单里，还没有任何入口能清掉它。
+         AND NOT EXISTS (
+           SELECT 1 FROM item_current ic
+           WHERE ic.item_id = i.id AND ic.last_type = 'discard'
+         )
        ORDER BY l.out_at DESC`,
     )
     .all() as {
@@ -588,11 +643,23 @@ export function listItems(db: DB, opts: ListItemsOptions = {}): { items: ItemWit
 
   if (opts.cursor) {
     const cur = decodeCursor(opts.cursor);
-    if (cur) {
-      // 复合游标：严格小于上一页最后一条 (created_at, id)
-      where.push('(i.created_at < ? OR (i.created_at = ? AND i.id < ?))');
-      params.push(cur.createdAt, cur.createdAt, cur.id);
+    if (!cur) {
+      /**
+      * 游标解析失败必须报错，不能静默忽略。
+      *
+      * 之前是 `if (cur) { ... }` —— 解析失败就什么条件都不加，
+      * 结果等于「从头再查一次」。客户端拿着它自己的 next_cursor
+      * 去翻页时，只要游标被截断/转义坏掉（URL 里 `|` 是合法字符，
+      * 但某些代理和手柄会吃掉它），就会无限重复第一页：
+      * 用户下拉十次看到的是同样的 30 条，还以为库里就这么多东西。
+      *
+      * 翻页失败要能被发现，而不是伪装成「没有更多了」。
+      */
+      throw new HttpError(400, '翻页参数不合法，请下拉刷新重新加载');
     }
+    // 复合游标：严格小于上一页最后一条 (created_at, id)
+    where.push('(i.created_at < ? OR (i.created_at = ? AND i.id < ?))');
+    params.push(cur.createdAt, cur.createdAt, cur.id);
   }
 
   const sql = `${ITEM_SELECT}

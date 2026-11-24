@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import type { AppEnv } from '../lib/middleware.ts';
 import { authMiddleware, ownerOnly } from '../lib/middleware.ts';
 import { getPlaceChain, getSubtreeIds } from '../lib/places.ts';
+import { ALIVE_IN_PLACE } from '../lib/alive.ts';
 import { tokenizeForFts } from '../lib/fts.ts';
 import { parseIntParam, parseLimit } from '../lib/params.ts';
 
@@ -21,14 +22,15 @@ routes.get('/places/:id/label', (c) => {
   if (chain.length === 0) return c.json({ error: '位置不存在' }, 404);
 
   const place = chain[chain.length - 1]!;
+  const subtree = getSubtreeIds(db, id);
   const itemCount = (
     db
       .prepare(
-        `SELECT COUNT(*) AS c FROM item_current
-         WHERE place_id IN (${getSubtreeIds(db, id).map(() => '?').join(',')})
-           AND last_type NOT IN ('discard')`,
+        `SELECT COUNT(*) AS c FROM item_current ic
+         WHERE ic.place_id IN (${subtree.map(() => '?').join(',')})
+           AND ${ALIVE_IN_PLACE('ic')}`,
       )
-      .get(...getSubtreeIds(db, id)) as { c: number }
+      .get(...subtree) as { c: number }
   ).c;
 
   return c.json({
@@ -57,8 +59,9 @@ routes.post('/places/labels', async (c) => {
       const subtree = getSubtreeIds(db, id);
       const cnt = db
         .prepare(
-          `SELECT COUNT(*) AS c FROM item_current
-           WHERE place_id IN (${subtree.map(() => '?').join(',')}) AND last_type NOT IN ('discard')`,
+          `SELECT COUNT(*) AS c FROM item_current ic
+           WHERE ic.place_id IN (${subtree.map(() => '?').join(',')})
+             AND ${ALIVE_IN_PLACE('ic')}`,
         )
         .get(...subtree) as { c: number };
       return {

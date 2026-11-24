@@ -13,6 +13,7 @@ import {
 } from '../lib/ai.ts';
 import { search, fallbackSuggestions, type Hit } from '../lib/search.ts';
 import { sha256 } from '../lib/auth.ts';
+import { trimmed } from '../lib/params.ts';
 import { now } from '../lib/id.ts';
 
 const routes = new Hono<AppEnv>();
@@ -91,7 +92,10 @@ routes.post('/ai/ask', async (c) => {
   const db = c.get('db');
   const cfg = loadAiConfig();
   const body = (await c.req.json().catch(() => ({}))) as { q?: string };
-  const question = body.q?.trim();
+  // trimmed 会挡住「q 传了数字/对象」这类类型错误：
+  // 直接 body.q?.trim() 在 q=123 时是 TypeError → 500，
+  // 而不是一句看得懂的 400。
+  const question = trimmed(body.q);
 
   if (!question) return c.json({ error: '请说你想找什么' }, 400);
 
@@ -200,7 +204,10 @@ routes.post('/ai/chat', async (c) => {
     history?: { role?: string; content?: string }[];
   };
 
-  const question = body.q?.trim();
+  // trimmed 会挡住「q 传了数字/对象」这类类型错误：
+  // 直接 body.q?.trim() 在 q=123 时是 TypeError → 500，
+  // 而不是一句看得懂的 400。
+  const question = trimmed(body.q);
   if (!question) return c.json({ error: '请说你想找什么' }, 400);
   if (question.length > 500) return c.json({ error: '这句话太长了' }, 400);
 

@@ -54,16 +54,37 @@ function hasFields(label, obj, fields) {
   else ok(`${label} 字段完整`);
 }
 
+/**
+ * 保证账号存在：先试登录，不行就注册。
+ *
+ * 早期这些脚本依赖「外面先手动建好 管理员/1234」，
+ * 密码规则改成至少 6 位之后就永远登不进去 —— 脚本在第 1 步
+ * 直接 return，后面所有断言都没执行，"测试全过" 因此毫无意义。
+ *
+ * 现在脚本自带前置条件，空库也能跑。
+ */
+async function ensureAccount(post, name, pin) {
+  const login = await post('/auth/login', { name, pin });
+  const body = login.body ?? login.json ?? {};
+  if (body.token) return body;
+
+  const reg = await post('/auth/register', { name, pin });
+  const rbody = reg.body ?? reg.json ?? {};
+  if (rbody.token) return rbody;
+  return body;
+}
+
 async function main() {
   console.log('\n═══ 1. 认证链路 ═══');
-  const login = await call('POST', '/auth/login', { name: '管理员', pin: '1234' });
-  if (login.status === 200 && login.body.token) {
-    TOKEN = login.body.token;
+  // ensureAccount 返回的是登录/注册的响应体本身（不是 {status, body} 包装）
+  const auth = await ensureAccount((p, b) => call('POST', p, b), '管理员', 'admin123456');
+  if (auth.token) {
+    TOKEN = auth.token;
     ok('login 返回 token');
-    hasFields('login 响应', login.body, ['token', 'user']);
-    hasFields('login.user', login.body.user, ['id', 'name', 'role']);
+    hasFields('login 响应', auth, ['token', 'user']);
+    hasFields('login.user', auth.user, ['id', 'name', 'role']);
   } else {
-    bad('login 失败', `HTTP ${login.status} ${JSON.stringify(login.body)}`);
+    bad('login 失败', JSON.stringify(auth));
     return;
   }
 
@@ -326,9 +347,17 @@ async function main() {
   if (delPlace.status === 400) ok('删除非空位置被正确拒绝');
   else bad(`删除非空位置返回 ${delPlace.status}（应 400）`);
 
-  const changePin = await call('POST', '/auth/change-pin', { old_pin: 'wrong', new_pin: '5678' });
+  // 原密码错时必须 401。
+  // 注意新密码要是合法的（>=6 位），否则会先被长度校验拦成 400，
+  // 那样测到的就不是「原密码校验」这件事了。
+  const changePin = await call('POST', '/auth/change-pin', { old_pin: 'wrongwrong', new_pin: 'newpass5678' });
   if (changePin.status === 401) ok('改密码需验证原密码');
-  else bad(`改密码未校验原密码，返回 ${changePin.status}`);
+  else bad(`改密码未校验原密码，返回 ${changePin.status} ${JSON.stringify(changePin.body)}`);
+
+  // 新密码太短要被拒（和注册保持同一条规则）
+  const tooShort = await call('POST', '/auth/change-pin', { old_pin: 'admin123456', new_pin: '123' });
+  if (tooShort.status === 400) ok('新密码不足 6 位被拒');
+  else bad(`短密码没被拒，返回 ${tooShort.status}`);
 
   const logoutAll = await call('POST', '/auth/logout-all');
   // 会把当前 token 之外的全清掉，当前 token 仍可用

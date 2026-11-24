@@ -20,7 +20,7 @@ import {
   type CreateItemInput,
 } from '../lib/items.ts';
 import { saveImage } from '../lib/images.ts';
-import { parseLimit } from '../lib/params.ts';
+import { parseLimit, trimmed } from '../lib/params.ts';
 
 const routes = new Hono<AppEnv>();
 routes.use('*', authMiddleware);
@@ -228,7 +228,7 @@ routes.post('/items/:id/event', async (c) => {
 
   // 借出/归还走专门的表，保证「借出未还」查询正确
   if (type === 'lend') {
-    if (!body.to_person?.trim()) return c.json({ error: '请填写借给谁' }, 400);
+    if (!trimmed(body.to_person)) return c.json({ error: '请填写借给谁' }, 400);
     const r = tx(db, () =>
       lendItem(db, itemId, {
         to_person: body.to_person!,

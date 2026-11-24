@@ -127,6 +127,33 @@ routes.post('/sync/push', async (c) => {
   const { tx } = await import('../db/index.ts');
 
   for (const op of ops) {
+    /*
+      先校验每个操作的基本形状，再进事务。
+
+      客户端传来的 ops 是 JSON 数组，里面可能装任何东西：
+      null、字符串、缺 op_id 的对象。之前直接 op.op_id 就会
+      在最外层抛 TypeError → 整批 500，连那些本来能成功的操作
+      也一起失败。离线补发被一次脏数据打断，整个队列就卡住了。
+
+      这里把它降级成「这一个操作失败」，其余照常执行。
+    */
+    if (!op || typeof op !== 'object') {
+      results.push({ op_id: '', ok: false, error: '操作格式不对（不是对象）' });
+      continue;
+    }
+    if (typeof op.op_id !== 'string' || !op.op_id) {
+      results.push({ op_id: '', ok: false, error: '缺少 op_id' });
+      continue;
+    }
+    if (typeof op.kind !== 'string') {
+      results.push({ op_id: op.op_id, ok: false, error: '缺少操作类型' });
+      continue;
+    }
+    if (!op.payload || typeof op.payload !== 'object') {
+      results.push({ op_id: op.op_id, ok: false, error: '缺少 payload' });
+      continue;
+    }
+
     try {
       // ── 幂等检查 ──
       // 客户端可能因超时重发同一批操作。已执行过的直接返回旧结果，
@@ -218,8 +245,24 @@ routes.post('/sync/push', async (c) => {
 
       results.push({ op_id: op.op_id, ok: true, item: r ?? undefined });
     } catch (e) {
-      // 单个操作失败不影响其他操作继续
-      results.push({ op_id: op.op_id, ok: false, error: e instanceof Error ? e.message : '执行失败' });
+      /*
+        单个操作失败不影响其他操作继续。
+
+        但错误信息不能原样回给客户端：里面可能是
+        「Provided value cannot be bound to SQLite parameter」这种
+        内部细节，用户看不懂，也没法据此做任何事。
+
+        业务层主动抛的 HttpError（「物品不存在」「目标位置已经被删除了」）
+        是给人看的，原样保留；其余一律归一成一句可操作的话，
+        细节打到服务端日志里供排查。
+      */
+      const isBizError = e instanceof Error && e.name === 'HttpError';
+      if (!isBizError) console.error('[同步推送失败]', op.kind, op.op_id, e);
+      results.push({
+        op_id: op.op_id,
+        ok: false,
+        error: isBizError ? (e as Error).message : '这条没能同步，稍后会自动重试',
+      });
     }
   }
 
@@ -235,7 +278,15 @@ routes.get('/stats', (c) => {
   const items = db.prepare('SELECT COUNT(*) AS c FROM items WHERE deleted_at IS NULL').get() as { c: number };
   const places = db.prepare('SELECT COUNT(*) AS c FROM places WHERE archived_at IS NULL').get() as { c: number };
   const openLends = db.prepare('SELECT COUNT(*) AS c FROM lends WHERE returned_at IS NULL').get() as { c: number };
-  const lost = db.prepare(`SELECT COUNT(*) AS c FROM item_current WHERE last_type = 'lost'`).get() as { c: number };
+  // lost 也要排除已删除的：否则删掉一件「丢失」的东西之后，
+  // 设置页还一直显示「1 件丢失」，点进去却找不到。
+  const lost = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM item_current ic
+       JOIN items i ON i.id = ic.item_id
+       WHERE ic.last_type = 'lost' AND i.deleted_at IS NULL`,
+    )
+    .get() as { c: number };
 
   return c.json({
     items: items.c ?? 0,

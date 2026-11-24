@@ -46,6 +46,8 @@ export default function HomeScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** 翻页专用的错误：和顶部 error 分开，因为它要显示在列表底部 */
+  const [moreError, setMoreError] = useState<string | null>(null);
   const [q, setQ] = useState('');
   const [stats, setStats] = useState<{ items: number; places: number; open_lends: number } | null>(null);
 
@@ -82,8 +84,9 @@ export default function HomeScreen() {
     };
   }, [q]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (resetPage = false) => {
     setError(null);
+    if (resetPage) setMoreError(null);
     try {
       // 在线优先，失败自动回落本地缓存。
       // 这里只要一次 items 请求：缓存层和列表用的是同一份数据，
@@ -137,8 +140,22 @@ export default function HomeScreen() {
         return [...prev, ...r.items.filter((x) => !seen.has(x.id))];
       });
       setCursor(r.next_cursor);
-    } catch {
-      /* 翻页失败不影响已经看到的内容 */
+    } catch (e) {
+      /*
+        翻页失败要让人看见，不能默默吞掉。
+
+        之前这里是空 catch，于是两种情况在界面上完全一样：
+          · 真的没有更早的记录了
+          · 游标坏了 / 网络断了，其实还有很多
+        用户会以为库就这么多东西，然后放弃往下翻。
+
+        这里清掉游标并提示一句：清掉是为了避免他反复点同一个坏游标。
+      */
+      setCursor(null);
+      const msg = e instanceof Error ? e.message : '没能加载更早的记录';
+      // 显示在按钮原地，不要写到页面顶部的 error 里——
+      // 用户这时已经在列表底部，顶部那条他根本看不到。
+      setMoreError(msg);
     } finally {
       setLoadingMore(false);
     }
@@ -288,13 +305,13 @@ export default function HomeScreen() {
 
         {/* 离线/待同步状态：正常时不占位置 */}
         <View style={{ paddingHorizontal: 20, marginTop: 10 }}>
-          <SyncBar dark={dark} onRetry={() => { sync().then(load); }} />
+          <SyncBar dark={dark} onRetry={() => { sync().then(() => load()); }} />
         </View>
 
         {error ? (
           <View style={{ marginHorizontal: 20, marginTop: 16, padding: 14, borderRadius: theme.radius.md, backgroundColor: dark ? '#3A1F1F' : '#FEF2F2' }}>
             <Text style={{ color: p.danger, fontSize: 13, lineHeight: 19 }}>{error}</Text>
-            <Pressable onPress={load} style={{ marginTop: 8 }}>
+            <Pressable onPress={() => load()} style={{ marginTop: 8 }}>
               <Text style={{ color: p.danger, fontSize: 13, fontWeight: '600' }}>重试</Text>
             </Pressable>
           </View>
@@ -456,6 +473,26 @@ export default function HomeScreen() {
                   ) : (
                     <Text style={{ fontSize: 13, color: p.textMuted }}>看更早的记录</Text>
                   )}
+                </Pressable>
+              ) : null}
+
+              {/*
+                翻页失败时在按钮原地给一句提示。
+                顶部的 error 条在页面最上面，而用户这时已经滚到底部了，
+                写在那里等于没写。
+              */}
+              {moreError ? (
+                <Pressable
+                  onPress={() => {
+                    setMoreError(null);
+                    void load(true);
+                  }}
+                  style={({ pressed }) => [styles.moreBtn, { borderColor: p.border, opacity: pressed ? 0.6 : 1 }]}
+                >
+                  <Text style={{ fontSize: 12, color: p.danger, textAlign: 'center', lineHeight: 18 }}>
+                    {moreError}
+                    {'\n'}点这里从头重新加载
+                  </Text>
                 </Pressable>
               ) : null}
             </View>

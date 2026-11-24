@@ -23,6 +23,7 @@ import { hashPin, verifyPin, newToken, hashToken, TOKEN_TTL_MS } from '../lib/au
 import { now } from '../lib/id.ts';
 import { checkLoginAllowed, recordLoginFailure, clearLoginFailures } from '../lib/ratelimit.ts';
 import { deleteUser } from '../lib/users.ts';
+import { trimmed } from '../lib/params.ts';
 
 const routes = new Hono<AppEnv>();
 
@@ -115,9 +116,13 @@ routes.post('/register', async (c) => {
     code?: string;
   };
 
-  const name = body.name?.trim();
-  const pin = body.pin?.trim();
-  const code = body.code?.trim();
+  // 一律用 trimmed：可选链只挡 null/undefined，挡不住类型错误。
+  // 有人发 {"name": 123} 时 body.name?.trim 是 undefined，
+  // 调 undefined() 就是 TypeError → 500「服务器内部错误」，
+  // 而真实原因是「名字不是字符串」，本该是 400。
+  const name = trimmed(body.name);
+  const pin = trimmed(body.pin);
+  const code = trimmed(body.code);
 
   if (!name) return c.json({ error: '请填写名字' }, 400);
   if (name.length > 30) return c.json({ error: '名字最多 30 个字' }, 400);
@@ -185,8 +190,8 @@ routes.post('/setup', async (c) => {
     return c.json({ error: '系统已初始化，请直接登录' }, 400);
   }
   const body = (await c.req.json().catch(() => ({}))) as { name?: string; pin?: string };
-  const name = body.name?.trim();
-  const pin = body.pin?.trim();
+  const name = trimmed(body.name);
+  const pin = trimmed(body.pin);
   if (!name) return c.json({ error: '请填写名字' }, 400);
   if (name.length > 30) return c.json({ error: '名字太长了' }, 400);
   if (!pin || pin.length < 4) return c.json({ error: '密码至少 4 位' }, 400);
@@ -209,8 +214,8 @@ routes.post('/setup', async (c) => {
 routes.post('/login', async (c) => {
   const db = c.get('db');
   const body = (await c.req.json().catch(() => ({}))) as { name?: string; pin?: string };
-  const name = body.name?.trim();
-  const pin = body.pin?.trim();
+  const name = trimmed(body.name);
+  const pin = trimmed(body.pin);
   const ip = clientIp(c);
 
   if (!name || !pin) return c.json({ error: '请填写名字和密码' }, 400);
@@ -281,7 +286,7 @@ routes.patch('/me', authMiddleware, async (c) => {
   const db = c.get('db');
   const me = c.get('user');
   const body = (await c.req.json().catch(() => ({}))) as { name?: string };
-  const name = body.name?.trim();
+  const name = trimmed(body.name);
 
   if (!name) return c.json({ error: '昵称不能为空' }, 400);
   if (name.length > 30) return c.json({ error: '昵称最多 30 个字' }, 400);
@@ -325,8 +330,8 @@ routes.post('/change-pin', authMiddleware, async (c) => {
   const user = c.get('user');
   const body = (await c.req.json().catch(() => ({}))) as { old_pin?: string; new_pin?: string };
 
-  const oldPin = body.old_pin?.trim();
-  const newPin = body.new_pin?.trim();
+  const oldPin = trimmed(body.old_pin);
+  const newPin = trimmed(body.new_pin);
 
   if (!oldPin || !newPin) return c.json({ error: '请填写原密码和新密码' }, 400);
   if (newPin.length < 6) return c.json({ error: '新密码至少 6 位' }, 400);

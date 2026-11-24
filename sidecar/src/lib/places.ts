@@ -1,6 +1,7 @@
 import type { DB } from '../db/index.ts';
 import { recordChange } from '../db/index.ts';
 import { newId, now } from '../lib/id.ts';
+import { ALIVE_IN_PLACE } from './alive.ts';
 
 export interface Place {
   id: string;
@@ -21,6 +22,21 @@ export type PlaceKind = (typeof PLACE_KINDS)[number];
 export function getPlace(db: DB, id: string): Place | null {
   const row = db.prepare('SELECT * FROM places WHERE id = ?').get(id) as Place | undefined;
   return row ? { ...row } : null;
+}
+
+/**
+ * 位置名称校验（最后一道防线）
+ *
+ * 参数是 unknown：调用方是 JSON 请求体，类型断言 `as { name?: string }`
+ * 只是让编译器闭嘴，运行时传数字进来 `.trim()` 就炸。
+ * 校验函数必须自己挡住，而不是假设上游守规矩。
+ */
+export function validatePlaceName(raw: unknown, maxLen = 100): string {
+  if (typeof raw !== 'string') throw new HttpError(400, '位置名称必须是文字');
+  const t = raw.trim();
+  if (!t) throw new HttpError(400, '位置名称不能为空');
+  if (t.length > maxLen) throw new HttpError(400, `位置名称太长了（最多 ${maxLen} 字）`);
+  return t;
 }
 
 /**
@@ -115,11 +131,16 @@ export function getPlaceTree(db: DB): PlaceNode[] {
     .all() as Place[];
 
   // 一次查出「每个位置直接有多少件」
+  //
+  // 必须排除软删除的：item_current 只有事件流推导出的当前位置，
+  // 不含 deleted_at。删掉的物品仍然留在 item_current 里，
+  // 直接 COUNT 会让位置卡片显示「3 件」而列表只有 1 件，
+  // 并且让空位置永远删不掉。
   const directRows = db
     .prepare(
-      `SELECT place_id, COUNT(*) AS c FROM item_current
-       WHERE last_type NOT IN ('discard') AND place_id IS NOT NULL
-       GROUP BY place_id`,
+      `SELECT ic.place_id AS place_id, COUNT(*) AS c FROM item_current ic
+       WHERE ${ALIVE_IN_PLACE('ic')}
+       GROUP BY ic.place_id`,
     )
     .all() as { place_id: string; c: number }[];
 
@@ -179,9 +200,10 @@ export function createPlace(
     }
   }
 
-  const name = input.name?.trim() ?? '';
+  // 同 validateName：JSON 请求体里的 name 可能是任何类型，
+  // 直接 .trim() 遇到数字会 TypeError → 500。
+  const name = validatePlaceName(input.name);
   if (!name) throw new HttpError(400, '位置名称不能为空');
-  if (name.length > 100) throw new HttpError(400, '位置名称太长了（最多 100 字）');
 
   db.prepare(
     `INSERT INTO places (id, parent_id, name, kind, photo, note, sort_order, created_at)
@@ -228,8 +250,8 @@ export function updatePlace(
     const ph = subtree.map(() => '?').join(',');
     const cnt = db
       .prepare(
-        `SELECT COUNT(*) AS c FROM item_current
-         WHERE place_id IN (${ph}) AND last_type NOT IN ('discard')`,
+        `SELECT COUNT(*) AS c FROM item_current ic
+         WHERE ic.place_id IN (${ph}) AND ${ALIVE_IN_PLACE('ic')}`,
       )
       .get(...subtree) as { c: number };
     affectedItems = cnt.c ?? 0;
@@ -247,10 +269,9 @@ export function updatePlace(
   const fields: string[] = [];
   const vals: (string | number | null)[] = [];
   if (patch.name !== undefined) {
-    const trimmed = patch.name.trim();
-    if (!trimmed) throw new HttpError(400, '位置名称不能为空');
+    // 走统一校验：改名同样可能是数字/对象
     fields.push('name = ?');
-    vals.push(trimmed);
+    vals.push(validatePlaceName(patch.name));
   }
   if (patch.note !== undefined) {
     fields.push('note = ?');
@@ -291,8 +312,8 @@ export function deletePlace(db: DB, id: string): void {
 
   const itemCount = db
     .prepare(
-      `SELECT COUNT(*) AS c FROM item_current
-       WHERE place_id = ? AND last_type NOT IN ('discard')`,
+      `SELECT COUNT(*) AS c FROM item_current ic
+       WHERE ic.place_id = ? AND ${ALIVE_IN_PLACE('ic')}`,
     )
     .get(id) as { c: number };
   if ((itemCount.c ?? 0) > 0) {

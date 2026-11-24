@@ -13,6 +13,7 @@ import {
 import { tx } from '../db/index.ts';
 import { saveImage } from '../lib/images.ts';
 import { listItems } from '../lib/items.ts';
+import { str } from '../lib/params.ts';
 
 const routes = new Hono<AppEnv>();
 routes.use('*', authMiddleware);
@@ -84,8 +85,8 @@ routes.post('/places', async (c) => {
     note = body.note ?? null;
   }
 
-  if (!name.trim()) return c.json({ error: '请填写位置名称' }, 400);
-  const safeKind = (PLACE_KINDS as readonly string[]).includes(kind) ? kind : 'container';
+  if (!str(name)?.trim()) return c.json({ error: '请填写位置名称' }, 400);
+  const safeKind = (PLACE_KINDS as readonly string[]).includes(str(kind) ?? '') ? kind : 'container';
 
   const place = tx(db, () =>
     createPlace(db, {
