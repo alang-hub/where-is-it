@@ -55,7 +55,17 @@ export function tx<T>(db: DB, fn: () => T): T {
   }
 }
 
-/** 记录一条变更，供 /api/sync 增量拉取 */
+/**
+ * 记录一条变更，供 /api/sync 增量拉取。
+ *
+ * 这里同时是所有写操作的汇聚点，所以也是 AI 问答缓存的失效点。
+ * /api/ai/ask 把答案连同物品「当前位置路径」一起缓存（ask: 前缀），
+ * 一旦物品被移动/借出/删除，旧缓存就是一条「确定但过期的位置」——
+ * 对「找东西」这件事来说，给出错误位置比说没找到害人得多。
+ * 因此任何 changes 写入都清空 ask: 缓存。
+ *
+ * rec: 前缀是「这张图片识别成什么」的缓存，图片内容不变就不失效，保留。
+ */
 export function recordChange(
   db: DB,
   entity: 'item' | 'place' | 'event' | 'lend',
@@ -66,6 +76,8 @@ export function recordChange(
   db.prepare(
     'INSERT INTO changes (entity, entity_id, op, at) VALUES (?, ?, ?, ?)',
   ).run(entity, entityId, op, at);
+  // 问答答案依赖物品位置/状态，任何数据变更都让它过期。
+  db.prepare("DELETE FROM ask_cache WHERE q_hash NOT LIKE 'rec:%'").run();
 }
 
 /** SQLite 返回的行是 null 原型对象，转成普通对象方便 JSON 化 */

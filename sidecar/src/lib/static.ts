@@ -26,21 +26,32 @@ export function serveStatic() {
     const dataDir = c.get('dataDir');
     const raw = c.req.path.replace(/^\/photos\//, '');
 
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(raw);
-    } catch {
-      return c.json({ error: '非法路径' }, 400);
-    }
+    // 解码可能失败（如 %25zz 一次解码后残留 %zz），两次都要包在 try 里。
+    // 之前第二次 decodeURIComponent(decoded) 直接写在 if 条件中，
+    // 遇到残留的非法百分号就抛 URIError → 500「服务器内部错误」。
+    // 图片服务免认证，任何人都能用 /photos/%25zz 稳定触发，应返回 4xx。
+    const safeDecode = (s: string): string | null => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return null;
+      }
+    };
 
-    // 只接受单层文件名：图片都是内容哈希命名，不需要任何子目录
+    const decoded = safeDecode(raw);
+    if (decoded === null) return c.json({ error: '非法路径' }, 400);
+    const twice = safeDecode(decoded);
+
+    // 只接受单层文件名：图片都是内容哈希命名，不需要任何子目录。
+    // twice === null 说明二次解码失败（残留非法百分号），也当非法路径处理。
     if (
       decoded.length === 0 ||
+      twice === null ||
       decoded.includes('/') ||
       decoded.includes('\\') ||
       decoded.includes('..') ||
       decoded.includes('\0') ||
-      decoded !== decodeURIComponent(decoded)
+      decoded !== twice
     ) {
       return c.json({ error: '非法路径' }, 403);
     }

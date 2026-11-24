@@ -59,6 +59,9 @@ export const useSync = create<SyncStore>((set, get) => ({
   sync: async () => {
     if (get().state === 'syncing') return;
     set({ state: 'syncing', lastError: null });
+    // 推送失败也要让用户看见：之前 set(lastError) 会被结尾的成功
+    // set({lastError:null}) 覆盖，等于把推送失败吞掉。
+    let pushError: string | null = null;
 
     try {
       // ── 1. 先推：离线期间的写入 ──
@@ -80,8 +83,9 @@ export const useSync = create<SyncStore>((set, get) => ({
             );
           }
         } catch (e) {
-          // 推送失败不算致命：可能是网络又断了，保留队列下次再试
-          set({ lastError: e instanceof Error ? e.message : '推送失败' });
+          // 推送失败不算致命：可能是网络又断了，保留队列下次再试。
+          // 但要留住原因并在结尾显示，不能被成功分支的 lastError:null 抹掉。
+          pushError = e instanceof Error ? e.message : '离线记录没能同步，稍后重试';
         }
       }
 
@@ -116,11 +120,12 @@ export const useSync = create<SyncStore>((set, get) => ({
 
       const pending = await pendingCount();
       set({
-        state: 'idle',
+        // 有操作没推上去 → 状态是 error，让用户看见而不是假装同步完成
+        state: pushError ? 'error' : 'idle',
         lastSyncAt: Date.now(),
         pending,
         offlineMode: false,
-        lastError: null,
+        lastError: pushError,
       });
     } catch (e) {
       const pending = await pendingCount().catch(() => 0);

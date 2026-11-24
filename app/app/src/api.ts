@@ -600,11 +600,17 @@ export const api = {
     }>('/api/ai/insights'),
 };
 
-/** 拼完整图片 URL（图片需要绝对地址） */
+/**
+ * 拼完整图片 URL（图片需要绝对地址）。
+ *
+ * 必须和 request() 用同一套主备记忆：图片是 <Image> 直接加载的裸 URL，
+ * 走不到 request() 的自动切换。之前这里写死 primary || fallback，
+ * 一旦主地址不通、文字请求已切到备用地址，所有图片都会裂图。
+ */
 export async function photoUrl(filename: string | null): Promise<string | null> {
   if (!filename) return null;
-  const { primary, fallback } = await getServerConfig();
-  const base = primary || fallback;
+  const bases = await currentBases(); // 内部已按 PREFERRED_KEY 排好优先顺序
+  const base = bases[0];
   if (!base) return null;
   return `${base}/photos/${encodeURIComponent(filename)}`;
 }

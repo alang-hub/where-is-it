@@ -74,8 +74,16 @@ export default function ChatScreen() {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
 
-  /** 从首页搜索框带问题进来时，进门就直接问，不用再点一次发送 */
+  /** 从首页搜索框带问题上来时，进门就直接问，不用再点一次发送 */
   const autoAsked = useRef(false);
+
+  /**
+   * 请求代号：每次「新对话」都 +1，让在途的旧请求结果作废。
+   *
+   * 之前点「新对话」只清空 messages，但正在转圈的 api.chat 没取消，
+   * 它回来时用函数式 setMessages(ms => [...ms, 旧答案]) 又把答案塞回刚清空的对话。
+   */
+  const genRef = useRef(0);
 
   /** 语音：问句也能说，不用打字 */
   const speech = useSpeech({
@@ -114,6 +122,7 @@ export default function ChatScreen() {
     setInput('');
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
+    const myGen = genRef.current;
     const userMsg: Message = { id: nextId(), role: 'user', text: q };
     const history: ChatTurn[] = messages
       .filter((m) => m.id !== 'greeting')
@@ -124,6 +133,8 @@ export default function ChatScreen() {
 
     try {
       const r = await api.chat(q, history);
+      // 期间点过「新对话」：这次结果属于上一个对话，丢弃
+      if (myGen !== genRef.current) return;
       setMessages((ms) => [
         ...ms,
         {
@@ -154,6 +165,8 @@ export default function ChatScreen() {
         /* 本地也失败就保持原始错误信息 */
       }
 
+      // 降级搜索期间也可能点了「新对话」，同样丢弃旧结果
+      if (myGen !== genRef.current) return;
       setMessages((ms) => [
         ...ms,
         {
@@ -165,14 +178,17 @@ export default function ChatScreen() {
         },
       ]);
     } finally {
-      setBusy(false);
+      // 只让「当前这一代」请求解除忙碌；旧请求回来不能把新对话的 busy 关掉
+      if (myGen === genRef.current) setBusy(false);
     }
   }
 
   function resetChat() {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    genRef.current += 1; // 作废在途请求
     setMessages([GREETING]);
     setInput('');
+    setBusy(false);
   }
 
   const isEmpty = messages.length <= 1;

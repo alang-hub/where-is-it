@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -89,18 +89,26 @@ export default function ItemDetail() {
   const [saving, setSaving] = useState(false);
   const [photoBusy, setPhotoBusy] = useState(false);
 
+  const loadGen = useRef(0);
+
   const load = useCallback(async () => {
     if (!id) return;
+    const gen = ++loadGen.current;
     setErr(null);
     try {
       const r = await api.item(id);
+      if (gen !== loadGen.current) return; // 已被更新的一次加载取代
       setItem(r.item);
       setHistory(r.history);
-      photoUrl(r.item.photo).then(setImgUrl);
+      setErr(null); // 旧请求失败留下的错误不能盖住这次成功
+      photoUrl(r.item.photo).then((url) => {
+        if (gen === loadGen.current) setImgUrl(url);
+      });
     } catch (e) {
+      if (gen !== loadGen.current) return;
       setErr(e instanceof Error ? e.message : '加载失败');
     } finally {
-      setLoading(false);
+      if (gen === loadGen.current) setLoading(false);
     }
   }, [id]);
 

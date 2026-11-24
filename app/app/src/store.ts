@@ -116,6 +116,8 @@ interface DraftState {
    * 明确带一句话，界面才能诚实地告诉用户「文字存了，照片没存」。
    */
   lastSubmitWarning: string | null;
+  /** 识别代号：skipAi/重新拍照时 +1，让在途的旧识别结果作废 */
+  recognizeGen: number;
 
   startRecognition: (photo: { uri: string; name: string; type: string }, aiEnabled: boolean) => Promise<void>;
   setPlace: (id: string | null) => void;
@@ -137,23 +139,29 @@ export const useDraft = create<DraftState>((set, get) => ({
   aiUnavailableReason: null,
   photo: null,
   lastSubmitWarning: null,
+  recognizeGen: 0,
 
   /**
    * 拍照后立即进入「识别中」，同时给出空表单让用户能马上手填。
    * AI 结果回来后就地填充，不打断用户已经输入的内容。
    */
   startRecognition: async (photo, aiEnabled) => {
+    // 每开一次识别就 +1，旧识别回来时靠它判断是否已被跳过/替换
+    const gen = get().recognizeGen + 1;
     set({
       photo,
       drafts: [],
       recognizing: aiEnabled,
       aiUnavailableReason: aiEnabled ? null : '已在设置中关闭 AI 识别',
+      recognizeGen: gen,
     });
 
     if (!aiEnabled) return;
 
     try {
       const r = await api.recognize(photo);
+      // 期间点过「不等了」或重新拍了照：这次结果作废，别覆盖手填内容
+      if (gen !== get().recognizeGen) return;
       const current = get().drafts;
 
       // 用户已经在手填了：只在不覆盖现有内容的前提下补进去
@@ -179,6 +187,8 @@ export const useDraft = create<DraftState>((set, get) => ({
         });
       }
     } catch (e) {
+      // 同样：跳过/重拍之后到达的旧错误也不该覆盖「已跳过」
+      if (gen !== get().recognizeGen) return;
       set({
         recognizing: false,
         aiUnavailableReason: e instanceof Error ? e.message : 'AI 暂时不可用，手动填就行',
@@ -224,8 +234,12 @@ export const useDraft = create<DraftState>((set, get) => ({
       drafts: [...s.drafts, { name: '', category: '其他', note: '', confidence: 1, source: 'manual' }],
     })),
 
-  /** 用户不想等 AI：立刻清空识别态，进空表单 */
-  skipAi: () => set({ recognizing: false, aiUnavailableReason: '已跳过 AI，手动填写' }),
+  /** 用户不想等 AI：立刻清空识别态，并让在途识别结果作废 */
+  skipAi: () => set((s) => ({
+    recognizing: false,
+    aiUnavailableReason: '已跳过 AI，手动填写',
+    recognizeGen: s.recognizeGen + 1,
+  })),
 
   reset: () => set({
     drafts: [],

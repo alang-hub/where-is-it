@@ -64,6 +64,12 @@ export default function HomeScreen() {
   } | null>(null);
   const suggestTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  /**
+   * 请求代号：刷新/重进页面时 +1，作废在途的 load 和 loadMore。
+   * 二者都会 setCursor，交叠时旧请求用旧游标覆盖新游标会漏段/重复请求。
+   */
+  const genRef = useRef(0);
+
   useEffect(() => {
     const text = q.trim();
     if (text.length === 0) {
@@ -85,8 +91,10 @@ export default function HomeScreen() {
   }, [q]);
 
   const load = useCallback(async (resetPage = false) => {
+    const myGen = ++genRef.current;
     setError(null);
-    if (resetPage) setMoreError(null);
+    // 下拉刷新/切页回来都是全新加载，底部那条旧的翻页错误该清掉
+    setMoreError(null);
     try {
       // 在线优先，失败自动回落本地缓存。
       // 这里只要一次 items 请求：缓存层和列表用的是同一份数据，
@@ -96,6 +104,7 @@ export default function HomeScreen() {
         api.items({ limit: 30 }).catch(() => null),
         api.stats().catch(() => null),
       ]);
+      if (myGen !== genRef.current) return; // 已经被更新的一次加载取代
 
       setTree(treeData);
       if (page) {
@@ -104,15 +113,19 @@ export default function HomeScreen() {
       } else {
         // 接口不通 → 走本地缓存，至少还能看见东西在哪
         const cached = await loadItems({ limit: 30 });
+        if (myGen !== genRef.current) return;
         setItems(cached.items);
         setCursor(null);
       }
       if (st) setStats({ items: st.items, places: st.places, open_lends: st.open_lends });
     } catch (e) {
+      if (myGen !== genRef.current) return;
       setError(e instanceof Error ? e.message : '加载失败');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (myGen === genRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [loadPlaces, loadItems]);
 
@@ -131,9 +144,12 @@ export default function HomeScreen() {
 
   async function loadMore() {
     if (!cursor || loadingMore) return;
+    const myGen = genRef.current; // 记住这次翻页基于哪一代列表
     setLoadingMore(true);
     try {
       const r = await api.items({ limit: 30, cursor });
+      // 期间刷新/切页了：这次翻页属于旧列表，整批丢弃
+      if (myGen !== genRef.current) return;
       setItems((prev) => {
         // 服务端可能因为别人的改动返回重复项，按 id 去重
         const seen = new Set(prev.map((x) => x.id));
@@ -141,6 +157,7 @@ export default function HomeScreen() {
       });
       setCursor(r.next_cursor);
     } catch (e) {
+      if (myGen !== genRef.current) return;
       /*
         翻页失败要让人看见，不能默默吞掉。
 
@@ -157,7 +174,7 @@ export default function HomeScreen() {
       // 用户这时已经在列表底部，顶部那条他根本看不到。
       setMoreError(msg);
     } finally {
-      setLoadingMore(false);
+      if (myGen === genRef.current) setLoadingMore(false);
     }
   }
 

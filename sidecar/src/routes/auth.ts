@@ -71,6 +71,9 @@ export function getSetupCode(): { code: string; generated: boolean } {
  * 宁可让所有请求共用一个限流桶，也不要让攻击者靠伪造头分流。
  */
 function clientIp(c: { req: { header: (n: string) => string | undefined } }): string {
+  // 只有前面确实站着可信反向代理时才读代理头。
+  // 注意：x-real-ip 和 x-forwarded-for 一样是客户端随便能伪造的——
+  // 上一轮只堵了 XFF，这里若不跟着堵，换 X-Real-IP 一样能分流限流桶。
   if ((process.env.TRUST_PROXY ?? '').trim() === '1') {
     const xff = c.req.header('x-forwarded-for');
     if (xff) {
@@ -80,7 +83,8 @@ function clientIp(c: { req: { header: (n: string) => string | undefined } }): st
     const real = c.req.header('x-real-ip')?.trim();
     if (real) return real;
   }
-  return c.req.header('x-real-ip')?.trim() || 'unknown';
+  // 直连部署：一律聚合到 unknown，宁可共用限流桶也不让伪造头分流。
+  return 'unknown';
 }
 
 function issueToken(db: DB, userId: number): { token: string; expires_at: number } {
