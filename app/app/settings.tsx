@@ -525,7 +525,6 @@ export default function SettingsScreen() {
               value={oldPin}
               onChangeText={setOldPin}
               secureTextEntry
-              keyboardType="number-pad"
               placeholder="现在的密码"
               placeholderTextColor={p.textMuted}
               style={[styles.pinInput, { color: p.text, borderColor: p.border, backgroundColor: dark ? '#2A251D' : '#FAF8F5' }]}
@@ -536,8 +535,7 @@ export default function SettingsScreen() {
               value={newPin}
               onChangeText={setNewPin}
               secureTextEntry
-              keyboardType="number-pad"
-              placeholder="至少 4 位"
+              placeholder="至少 6 位，字母数字都行"
               placeholderTextColor={p.textMuted}
               style={[styles.pinInput, { color: p.text, borderColor: p.border, backgroundColor: dark ? '#2A251D' : '#FAF8F5' }]}
             />
@@ -548,7 +546,7 @@ export default function SettingsScreen() {
                 label="改"
                 onPress={doChangePin}
                 loading={pinBusy}
-                disabled={!oldPin.trim() || newPin.trim().length < 4}
+                disabled={!oldPin.trim() || newPin.trim().length < 6}
                 dark={dark}
                 style={{ flex: 1 }}
               />
