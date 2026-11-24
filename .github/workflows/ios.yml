@@ -10,8 +10,13 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 60
+    # macos-15 自带 Xcode 16.1（Swift 6.1），而 React Native 0.88 的
+    # ExpoModulesJSI 子包声明 Swift tools 6.2.0，SPM 解析直接失败：
+    #   package 'apple' is using Swift tools version 6.2.0
+    #   but the installed version is 6.1.0
+    # macos-26 携带 Xcode 26 / Swift 6.2，才能满足。
+    runs-on: macos-26
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v4
