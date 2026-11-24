@@ -33,12 +33,13 @@ services:
 
   # ── 应用服务 ──────────────────────────────────
   #
-  # 镜像来自 GHCR，不在 NAS 上编译：
-  #   - NAS 通常没有 Node，也没有这份源码
-  #   - 编译要跑 npm ci，在 ARM 的 NAS 上要好几分钟
-  # 需要本地改代码重新构建时，用 docker-compose.build.yml 覆盖。
+  # 在 NAS 上本地构建。需要先把仓库里的 sidecar/ 目录拷到本机，
+  # 目录结构见 deploy/README.md。
   sidecar:
-    image: ghcr.io/alang-hub/where-is-it:latest
+    build:
+      context: ./sidecar
+      dockerfile: Dockerfile
+    image: whereisit-local:latest
     container_name: whereisit-api
     restart: unless-stopped
     # 不映射端口：只能通过 caddy 访问

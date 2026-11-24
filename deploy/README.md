@@ -1,6 +1,6 @@
 # 服务端部署（飞牛 NAS / Docker）
 
-从零到能用的完整步骤。全程在 NAS 上进行，不需要在这台机器上装 Node。
+从零到能用。**镜像在 NAS 上本地构建**，不需要 GHCR 账号，也不需要联网拉私有镜像。
 
 ---
 
@@ -12,104 +12,133 @@
 | **域名在哪个服务商** | 自动签证书要用它的 DNS API。本文按 Cloudflare 写 |
 | **NAS 有没有公网 IPv6** | 家用宽带通常只有 IPv6 可直连，IPv4 基本都在大内网 |
 
-如果这三样暂时都没有，可以先只跑内网（见文末「只用内网」），功能都是全的，只是出门连不上。
+三样暂时都没有也能用，见文末「只用内网」。
 
 ---
 
-## 1. 准备目录
+## 1. 传代码上去
 
-SSH 登进 NAS，找个空间充足的卷：
+因为要本地构建，`deploy/` 和 `sidecar/` 两个目录都得在 NAS 上，**并且保持兄弟关系**（compose 里是 `context: ./sidecar`）。
 
-```bash
-mkdir -p /vol1/1000/docker/whereis-it
-cd /vol1/1000/docker/whereis-it
-```
-
-需要拿两个文件过来（从仓库的 `deploy/` 目录）：
+最省事的做法：整个仓库拷过去。
 
 ```bash
-# 在你自己电脑上执行，把这两个文件传上去
-scp deploy/docker-compose.yml  nas:/vol1/1000/docker/whereis-it/
-scp deploy/Caddyfile           nas:/vol1/1000/docker/whereis-it/
+# 在你自己的电脑上，进入项目根目录
+rsync -av --exclude node_modules --exclude .git --exclude 'app' \
+  ./  nas:/vol1/1000/docker/where-is-it/
 ```
 
-> `Caddyfile` 必须和 `docker-compose.yml` 放在同一目录，compose 里是按 `./Caddyfile` 挂载的。
+或者用飞牛的「文件管理」把 `deploy/` 和 `sidecar/` 两个文件夹一起上传到同一个目录下。
+
+传完应该是这样：
+
+```
+/vol1/1000/docker/where-is-it/
+├── deploy/
+│   ├── docker-compose.yml
+│   ├── Caddyfile
+│   └── .env.example
+└── sidecar/
+    ├── Dockerfile
+    ├── docker-entrypoint.sh
+    ├── package.json
+    ├── package-lock.json
+    ├── tsconfig.json
+    └── src/
+```
+
+> `app/`（iOS 客户端）不用传，NAS 上不需要它。
 
 ---
 
 ## 2. 配置环境变量
 
 ```bash
-cd /vol1/1000/docker/whereis-it
-cat > .env <<'EOF'
-# ── 域名与证书 ──
-DOMAIN=shiwu.你的域名.com
-ADMIN_EMAIL=你的邮箱@example.com
-CF_API_TOKEN=
-
-# ── 时区 ──
-TZ=Asia/Shanghai
-
-# ── AI（先留空也能用，功能全在，只是不自动识别）──
-AI_API_KEY=
-AI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-AI_VISION_MODEL=qwen-vl-plus
-AI_CHAT_MODEL=qwen-plus
-
-# ── 首次启动的管理员账号 ──
-BOOTSTRAP_NAME=管理员
-BOOTSTRAP_PIN=改成你自己的密码
-EOF
+cd /vol1/1000/docker/whereis-it/deploy
+cp .env.example .env
+vi .env
 ```
 
-**`BOOTSTRAP_PIN` 一定要改。** 默认是 `1234`，服务一上线就是公网可达的状态。
+要改的只有这几行：
+
+```ini
+DOMAIN=shiwu.你的域名.com
+ADMIN_EMAIL=你的邮箱@example.com
+CF_API_TOKEN=你的_token
+BOOTSTRAP_PIN=改成你自己的密码
+```
+
+**`BOOTSTRAP_PIN` 一定要改**，默认 `1234`，服务一上线就是公网可达。
+
+`AI_API_KEY` 可以先留空——所有功能都能手动用，只是不自动识别图片。
 
 ### CF_API_TOKEN 怎么拿
 
 Cloudflare 控制台 → 右上角头像 → **My Profile** → **API Tokens** → **Create Token** →
 用模板 **Edit zone DNS** → Zone Resources 选你的域名 → 创建后复制。
 
-权限只需要 `Zone.DNS:Edit`，别给全权限。
+只需要 `Zone.DNS:Edit`，别给全权限。
 
 ---
 
-## 3. 启动
+## 3. 构建并启动
 
 ```bash
-docker compose pull
-docker compose up -d
+cd /vol1/1000/docker/whereis-it/deploy
+docker compose up -d --build
 ```
 
-第一次会拉镜像（约 100MB）。然后看日志：
+第一次构建要装依赖，**3–8 分钟**（取决于 NAS 性能）。之后改代码再 `--build` 会走缓存，快很多。
+
+看进度：
+
+```bash
+docker compose logs -f sidecar
+```
+
+看到「服务端已启动」和「已创建管理员」就对了。
+
+然后看证书：
 
 ```bash
 docker compose logs -f caddy
 ```
 
-等看到证书签发成功的字样（`certificate obtained successfully`）就好了。
-**通常 10–60 秒**，取决于 DNS 生效速度。
-
-然后浏览器打开 `https://你的域名`，用第 2 步设的账号登录。
+等出现 `certificate obtained successfully`。**通常 10–60 秒**。
 
 ---
 
 ## 4. 验证
 
-浏览器打开 `https://你的域名` → 点 **服务状态** 页签。这一页就是为「部署后确认」而做的：
+浏览器打开 `https://你的域名` → 点 **服务状态** 页签：
 
 | 看什么 | 正常值 |
 |---|---|
 | 磁盘 | 剩余空间有数字，百分比不是红的 |
-| **数据目录可写** | **正常** ← 这条最关键 |
-| 照片目录 | 「还没创建（拍第一张照片时自动建）」或已有文件数 |
-| AI | 配了 key 就是「已配置」，没配就是「未配置」 |
-| 数据表 | items / places 都有行数 |
+| **数据目录可写** | **正常** ← 最关键 |
+| 照片目录 | 「还没创建（拍第一张照片时自动建）」 |
+| AI | 配了 key 是「已配置」，没配是「未配置」 |
+| 数据表 | items / places 有行数 |
 
-如果「数据目录可写」是红的，看下一节。
+「数据目录可写」要是红的，看下一节。
 
 ---
 
 ## 5. 出问题怎么查
+
+### 构建失败
+
+```bash
+docker compose build sidecar 2>&1 | tail -40
+```
+
+常见原因：
+
+| 报错 | 原因 |
+|---|---|
+| `bad interpreter: no such file or directory` | `docker-entrypoint.sh` 变成 CRLF 了。Dockerfile 里已加 `sed` 去 CRLF，如果还报就是没生效，手动 `sed -i 's/\r$//' sidecar/docker-entrypoint.sh` |
+| `npm ci` 失败 | `package-lock.json` 和 `package.json` 不同步 |
+| `no space left on device` | NAS 磁盘满了，Docker 的镜像层很占地方 |
 
 ### 容器是绿的，但网页打不开
 
@@ -118,7 +147,7 @@ docker compose ps
 docker compose logs caddy | tail -30
 ```
 
-最常见的是证书没签下来。先在**内网**验证服务本身是好的：
+先在**内网**验证服务本身：
 
 ```
 http://NAS的内网IP:8080
@@ -130,51 +159,52 @@ http://NAS的内网IP:8080
 
 按顺序查：
 
-1. `CF_API_TOKEN` 是否有 `Zone.DNS:Edit` 权限，且范围包含这个域名
-2. 域名的 NS 是不是真的指向 Cloudflare（`dig NS 你的域名`）
-3. DNS 记录里有没有挡住 `_acme-challenge` 的 CNAME
-
-> **用了 Cloudflare 代理（橙云）的话**：Caddy 走的是 DNS-01 验证，和代理无关，橙云也能签。但橙云会挡住 IPv6 直连，如果你打算让手机直连 NAS，得改成**灰云**（DNS only）。
+1. `CF_API_TOKEN` 是否有 `Zone.DNS:Edit`，范围是否包含这个域名
+2. NS 是不是真的指向 Cloudflare：`dig NS 你的域名`
+3. 有没有挡 `_acme-challenge` 的 CNAME
 
 ### 「数据目录不可写」
 
-容器以 uid 1001 运行，而 `./data/app` 是宿主机建的，属主对不上。症状是**能查能看，但一拍照就失败**。
+容器以 uid 1001 运行，`./data/app` 是宿主机建的，属主对不上。
+症状是**能查能看，但一拍照就失败**。
 
 ```bash
+cd /vol1/1000/docker/whereis-it/deploy
 sudo chown -R 1001:1001 ./data
 docker compose restart sidecar
 ```
 
-不想用 1001 的话，在 compose 里指定跑成你自己的用户：
+不想用 1001，就在 compose 的 sidecar 下加：
 
 ```yaml
-sidecar:
-  user: "1000:1000"
+    user: "1000:1000"
 ```
+
+（`id -u` 查你 NAS 用户的 uid）
 
 ### 手机在外网连不上
 
-1. 先确认 NAS 真的有公网 IPv6：在 NAS 上 `curl -6 ifconfig.co`，能回一个 IPv6 地址才算
-2. 用手机 4G（**关掉 WiFi**）访问 `https://你的域名`，能开就说明链路通
-3. 还是不行就看路由器的 IPv6 防火墙是否放行了入站 443
+1. NAS 上 `curl -6 ifconfig.co`，能回 IPv6 地址才算有公网 IPv6
+2. 手机关 WiFi 用 4G 访问 `https://你的域名`
+3. 还不行看路由器 IPv6 防火墙是否放行入站 443
 
-**兜底方案：Tailscale。** NAS 和手机都装，记下 NAS 的 `100.x.x.x`，在 App 的「服务器地址」里填备用地址。不依赖公网，也不需要证书。
+**兜底：Tailscale。** NAS 和手机都装，记下 NAS 的 `100.x.x.x`，在 App「服务器地址」里填备用地址。不依赖公网也不需要证书。
 
 ---
 
-## 6. 数据在哪、怎么备份
+## 6. 数据与备份
 
 ```
-./data/app/sidecar.db     数据库
-./data/app/photos/        照片（按内容哈希命名，天然去重）
-./data/caddy/             证书
+deploy/data/app/sidecar.db     数据库
+deploy/data/app/photos/        照片（内容哈希命名，天然去重）
+deploy/data/caddy/             证书
 ```
 
-备份直接点网页：**服务状态 → 下载数据库备份**。它走 `VACUUM INTO`，是自洽的快照。
+备份点网页：**服务状态 → 下载数据库备份**（走 `VACUUM INTO`，自洽快照）。
 
-> 别直接 `cp sidecar.db`。WAL 模式下最近的写入还在 `sidecar.db-wal` 里，只拷主文件会少数据——比没备份更糟。
+> 别直接 `cp sidecar.db`。WAL 模式下最近的写入还在 `sidecar.db-wal`，只拷主文件会少数据——比没备份更糟。
 
-照片是普通文件，`rsync` 即可：
+照片 `rsync` 即可：
 
 ```bash
 rsync -av ./data/app/photos/ /另一个卷/photos-backup/
@@ -184,42 +214,42 @@ rsync -av ./data/app/photos/ /另一个卷/photos-backup/
 
 ## 7. 只用内网（先不上公网）
 
-不想折腾域名和证书，就用这一条：
+不想折腾域名证书：
 
 ```bash
-docker compose up -d caddy sidecar
+docker compose up -d --build
 ```
 
-浏览器打开 `http://NAS的内网IP:8080`。
+浏览器开 `http://NAS的内网IP:8080`。
 
-功能完全一样，包括 AI。区别只有两个：
+功能完全一样，包括 AI。差别只有：
 
-- 只能在局域网访问
-- 走明文 HTTP，登录密码在局域网里可见。所以**别把 8080 映射到公网**
+- 只能局域网访问
+- 明文 HTTP，密码在局域网可见。**别把 8080 映射到公网**
 
-之后想上公网，把 `.env` 补齐再 `docker compose up -d` 就行，不用动数据。
+之后想上公网，补 `.env` 再 `docker compose up -d`，数据不动。
 
 ---
 
 ## 8. 更新版本
 
 ```bash
-docker compose pull
-docker compose up -d
+# 传新代码上去后
+docker compose up -d --build
 ```
 
-数据在 `./data` 里，重建容器不会动它。
+数据在 `./data`，重建容器不会动它。
 
 ---
 
-## 附：镜像从哪来
-
-`ghcr.io/alang-hub/where-is-it:latest`
-
-由 GitHub Actions 构建（`.github/workflows/docker.yml`），同时出 `linux/amd64` 和 `linux/arm64` 两个架构——飞牛机器如果是 ARM 的也能直接跑。
-
-**要本地改代码重新构建**：
+## 9. 常用命令
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+docker compose ps                    # 状态
+docker compose logs -f sidecar       # 服务日志
+docker compose down                  # 停（数据保留）
+docker compose up -d                 # 起
+docker compose restart sidecar       # 只重启服务
+docker system df                     # Docker 占了多少空间
+docker image prune -f                # 清掉悬空镜像
 ```

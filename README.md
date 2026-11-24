@@ -82,18 +82,14 @@
 完整步骤见 **[deploy/README.md](deploy/README.md)**。最简版本：
 
 ```bash
-# NAS 上，把 docker-compose.yml 和 Caddyfile 放进同一目录
-cd /vol1/1000/docker/whereis-it
-
+# NAS 上：deploy/ 和 sidecar/ 要在同一个目录下
+cd /vol1/1000/docker/whereis-it/deploy
 cp .env.example .env
-# 编辑 .env：填 DOMAIN、ADMIN_EMAIL、CF_API_TOKEN、BOOTSTRAP_PIN
-#            AI_API_KEY 可以先留空，功能全在
-
-docker compose pull   # 镜像来自 GHCR，不在 NAS 上编译
-docker compose up -d
+vi .env                     # 填 DOMAIN、ADMIN_EMAIL、CF_API_TOKEN、BOOTSTRAP_PIN
+docker compose up -d --build
 ```
 
-镜像 `ghcr.io/alang-hub/where-is-it` 由 GitHub Actions 构建，同时出 `amd64` 和 `arm64`。
+镜像在 NAS 上本地构建，第一次 3–8 分钟。
 
 首次启动会自动创建管理员账号（默认 `管理员` / `1234`，由 `.env` 的 `BOOTSTRAP_*` 控制），**这个密码一定要改**。
 
