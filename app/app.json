@@ -7,6 +7,7 @@
     "scheme": "whereisit",
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
+    "icon": "./assets/icon.png",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.local.whereisit",
@@ -38,7 +39,19 @@
         }
       ],
       "expo-router",
-      "expo-secure-store"
+      "expo-secure-store",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 220,
+          "resizeMode": "contain",
+          "backgroundColor": "#FAF8F5",
+          "dark": {
+            "backgroundColor": "#17150F"
+          }
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": false
