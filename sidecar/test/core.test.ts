@@ -223,6 +223,31 @@ describe('★ 容器搬迁传导', () => {
     assert.equal(r.affectedItems, 0);
     assert.equal(r.place.name, '新名');
   });
+
+  test('位置改名/搬迁给子树物品写 item change（回归：增量同步路径刷新）', () => {
+    const db = freshDb();
+    const home = rootId(db);
+    const box = createPlace(db, { parent_id: home, name: '旧名' });
+    const it = createItem(db, { name: '盒里的东西', place_id: box.id });
+
+    const countItemChanges = () =>
+      (db.prepare("SELECT COUNT(*) AS c FROM changes WHERE entity='item' AND entity_id = ?").get(it.id) as { c: number }).c;
+    const before = countItemChanges();
+
+    // 改名会改变盒内物品的 path（家 › 旧名 → 家 › 新名）
+    updatePlace(db, box.id, { name: '新名' });
+    const afterRename = countItemChanges();
+    assert.ok(afterRename > before, '改名应给盒内物品补 item change，否则客户端离线路径陈旧');
+
+    // 搬迁（改 parent）同理
+    const room = createPlace(db, { parent_id: home, name: '卧室' });
+    updatePlace(db, box.id, { parent_id: room.id });
+    const afterMove = countItemChanges();
+    assert.ok(afterMove > afterRename, '搬迁应给盒内物品补 item change');
+
+    // 客户端拿到的路径确实变了
+    assert.equal(getItem(db, it.id)!.path, '家 › 卧室 › 新名');
+  });
 });
 
 describe('事务', () => {

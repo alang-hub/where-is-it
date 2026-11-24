@@ -26,7 +26,9 @@ export default function SearchScreen() {
     } else {
       router.replace('/chat');
     }
-  }, []);
+    // 依赖要含 params.q：组件实例被复用、q 从 A 变成 B 时也要重新转发，
+    // 否则停在转圈页永不跳转。
+  }, [params.q, router]);
 
   return (
     <SafeAreaView

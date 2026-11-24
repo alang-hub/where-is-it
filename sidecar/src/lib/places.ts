@@ -295,6 +295,30 @@ export function updatePlace(
   }
 
   recordChange(db, 'place', id, 'upsert', ts);
+
+  /**
+   * 位置改名或搬迁后，子树里所有物品的派生路径（item.path / place_chain）都变了。
+   * 但物品自身的 events 没动，item_current 也没有新事件——如果不额外记 item change，
+   * /api/sync 只返回 place 变更，客户端缓存里每件物品的 path 还是旧位置，
+   * 离线时按旧名显示、按新名搜不到。
+   *
+   * 给子树内仍在库中的物品各补一条 item change，让增量同步把它们的新路径带下去。
+   */
+  const affectsPath = patch.name !== undefined || movingParent;
+  if (affectsPath) {
+    const subtreeIds = getSubtreeIds(db, id);
+    if (subtreeIds.length > 0) {
+      const ph = subtreeIds.map(() => '?').join(',');
+      const affected = db
+        .prepare(
+          `SELECT ic.item_id FROM item_current ic
+           WHERE ic.place_id IN (${ph}) AND ${ALIVE_IN_PLACE('ic')}`,
+        )
+        .all(...subtreeIds) as { item_id: string }[];
+      for (const a of affected) recordChange(db, 'item', a.item_id, 'upsert', ts);
+    }
+  }
+
   return { place: getPlace(db, id)!, containerEventId, affectedItems };
 }
 

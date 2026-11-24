@@ -135,11 +135,16 @@ export async function removeCachedPlace(id: string): Promise<void> {
 export async function getCachedItems(limit = 100): Promise<Item[]> {
   if (WEB) return [];
   const db = await getDb();
+  // 多取一些再做过滤：/api/sync 会把 discard 物品也同步下来（客户端需要收到
+  // 状态变更），但在线列表按 ITEM_ALIVE 隐藏了它们，离线缓存也必须一致隐藏。
   const rows = await db.getAllAsync<{ payload: string }>(
     'SELECT payload FROM cache_items ORDER BY updated_at DESC LIMIT ?',
-    limit,
+    limit * 2,
   );
-  return rows.map((r) => JSON.parse(r.payload) as Item);
+  return rows
+    .map((r) => JSON.parse(r.payload) as Item)
+    .filter((it) => it.last_type !== 'discard' && !it.deleted_at)
+    .slice(0, limit);
 }
 
 export async function getCachedItem(id: string): Promise<Item | null> {
@@ -214,12 +219,15 @@ export async function searchCached(q: string, limit = 40): Promise<Item[]> {
   const all = await db.getAllAsync<{ payload: string }>(
     'SELECT payload FROM cache_items ORDER BY updated_at DESC LIMIT 1000',
   );
+  // 和在线列表保持一致：已删除/已丢弃的物品不参与离线浏览和搜索
+  const items = all
+    .map((r) => JSON.parse(r.payload) as Item)
+    .filter((it) => it.last_type !== 'discard' && !it.deleted_at);
   const needle = q.trim().toLowerCase();
-  if (!needle) return all.slice(0, limit).map((r) => JSON.parse(r.payload) as Item);
+  if (!needle) return items.slice(0, limit);
 
   const scored: { item: Item; s: number }[] = [];
-  for (const r of all) {
-    const it = JSON.parse(r.payload) as Item;
+  for (const it of items) {
     const hay = `${it.name} ${it.category} ${it.path} ${it.note ?? ''}`.toLowerCase();
     let s = 0;
     if (hay.includes(needle)) s += 2;

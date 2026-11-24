@@ -377,8 +377,28 @@ export function restoreItem(db: DB, id: string): ItemWithLocation {
   const ts = now();
   db.prepare('UPDATE items SET deleted_at = NULL WHERE id = ?').run(id);
   upsertFts(db, { ...row, deleted_at: null });
+
+  /**
+   * 如果这件东西在删除前被标记过 discard，光清 deleted_at 是不够的：
+   * item_current.last_type 还是 'discard'，ITEM_ALIVE 的两个条件里
+   * 「!discard」那项不满足，getItem/listItems/搜索依旧看不到它——
+   * 用户点了「恢复」却什么都没发生。
+   *
+   * appendEvent 规定 discard 之后只有 found 能翻转状态，
+   * 所以这里补一条 found 事件把它恢复成正常可见。
+   * 顺序不能颠倒：appendEvent 要求 deleted_at IS NULL（刚清掉才满足）。
+   */
+  const cur = db.prepare('SELECT last_type FROM item_current WHERE item_id = ?').get(id) as
+    | { last_type: string | null }
+    | undefined;
+  if (cur?.last_type === 'discard') {
+    appendEvent(db, id, 'found', { actor_id: row.created_by });
+  }
+
   recordChange(db, 'item', id, 'upsert', ts);
-  return getItem(db, id)!;
+  const restored = getItem(db, id);
+  if (!restored) throw new HttpError(404, '物品恢复后仍不可见');
+  return restored;
 }
 
 /**
@@ -432,9 +452,11 @@ export function appendEvent(
     throw new HttpError(400, '移动或入库必须指定目标位置');
   }
 
-  // 非位置事件：位置保持不变，避免当前位置被写成 NULL
+  // 只有 move/place 会改变物理位置。lend/return/lost/found/discard 一律沿用
+  // 当前位置。之前非位置分支写的是 `opts.to_place ?? fromPlace`——客户端
+  // 给借出事件透传了 to_place_id 就能偷偷改位置（家 → 卧室），违反注释约定。
   const changesLocation = type === 'move' || type === 'place';
-  const toPlace = changesLocation ? (opts.to_place ?? null) : (opts.to_place ?? fromPlace);
+  const toPlace = changesLocation ? (opts.to_place ?? null) : fromPlace;
 
   const ts = now();
   const res = db
@@ -445,6 +467,25 @@ export function appendEvent(
     .run(itemId, type, fromPlace, toPlace, opts.actor_id ?? null, ts, opts.note ?? null);
 
   recordChange(db, 'item', itemId, 'upsert', ts);
+
+  /**
+   * 丢弃时自动关掉仍在借出的记录。
+   *
+   * getOpenLends / 搜索虽然已经按 discard 过滤了，但 lends 表本身、
+   * /api/stats 的 open_lends、/api/sync 下发的 lends 三处没滤——
+   * 于是一件"借给妈妈又扔掉"的东西还在这些口径里挂着 open lend，
+   * 客户端离线缓存会把它显示成"借出中"。丢弃即视为这笔借出结束。
+   */
+  if (type === 'discard') {
+    const open = db
+      .prepare('SELECT id FROM lends WHERE item_id = ? AND returned_at IS NULL')
+      .all(itemId) as { id: number }[];
+    for (const l of open) {
+      db.prepare('UPDATE lends SET returned_at = ? WHERE id = ?').run(ts, l.id);
+      recordChange(db, 'lend', String(l.id), 'upsert', ts);
+    }
+  }
+
   return db.prepare('SELECT * FROM events WHERE id = ?').get(Number(res.lastInsertRowid)) as Event;
 }
 

@@ -34,6 +34,16 @@ describe('语音拆成多件', () => {
     assert.deepEqual(splitSpokenItems('五个本子'), ['本子']);
   });
 
+  test('数字开头的物品名不被吞掉首字（回归：三脚架/十字螺丝刀）', () => {
+    assert.deepEqual(splitSpokenItems('三脚架'), ['三脚架']);
+    assert.deepEqual(splitSpokenItems('十字螺丝刀'), ['十字螺丝刀']);
+    assert.deepEqual(splitSpokenItems('六味地黄丸'), ['六味地黄丸']);
+    assert.deepEqual(splitSpokenItems('2024新款笔记本'), ['2024新款笔记本']);
+    assert.deepEqual(splitSpokenItems('1号电池'), ['1号电池']);
+    // 真正带量词的仍要去掉数量
+    assert.deepEqual(splitSpokenItems('三件 T 恤'), ['T 恤']);
+  });
+
   test('单件不硬拆', () => {
     assert.deepEqual(splitSpokenItems('护照'), ['护照']);
     assert.deepEqual(splitSpokenItems('放在衣柜里的毛衣'), ['放在衣柜里的毛衣']);
@@ -44,8 +54,12 @@ describe('语音拆成多件', () => {
     assert.deepEqual(splitSpokenItems('   '), []);
   });
 
-  test('超长输入被丢弃（防脏数据）', () => {
-    assert.deepEqual(splitSpokenItems('x'.repeat(300)), []);
+  test('超长输入截断保留，不再整段丢弃（回归）', () => {
+    // 之前直接 filter 掉 >200 的段，用户说完一长串界面什么都没有，
+    // 以为语音识别失败了。现在截断到 200 字保留。
+    const r = splitSpokenItems('x'.repeat(300));
+    assert.equal(r.length, 1);
+    assert.equal(r[0]!.length, 200);
   });
 
   test('「和平」不被误切成两段', () => {

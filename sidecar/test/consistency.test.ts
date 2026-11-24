@@ -16,6 +16,8 @@ import {
   listItems,
   lendItem,
   getOpenLends,
+  deleteItem,
+  restoreItem,
 } from '../src/lib/items.ts';
 import { search } from '../src/lib/search.ts';
 import { cleanup, tableSizes } from '../src/lib/cleanup.ts';
@@ -67,6 +69,53 @@ describe('★ 已丢弃物品的一致性（回归）', () => {
     assert.equal(list.items.length, 1);
     assert.equal(list.items[0]!.name, 'B');
     assert.ok(b.id);
+  });
+
+  test('丢弃后删除再恢复，物品重新可见（回归）', () => {
+    const { db, home } = setup();
+    const it = createItem(db, { name: '坏数据线', place_id: home });
+    appendEvent(db, it.id, 'discard');
+    deleteItem(db, it.id);
+    assert.equal(getItem(db, it.id), null);
+
+    // 之前 restore 只清 deleted_at，last_type 仍是 discard，
+    // 恢复后列表/单查依旧看不到，用户以为恢复按钮坏了。
+    const restored = restoreItem(db, it.id);
+    assert.equal(restored.name, '坏数据线');
+    assert.ok(getItem(db, it.id), '恢复后单查应可见');
+    assert.ok(listItems(db, {}).items.some((x) => x.id === it.id), '恢复后列表应可见');
+    const cur = db.prepare('SELECT last_type FROM item_current WHERE item_id = ?').get(it.id) as
+      | { last_type: string }
+      | undefined;
+    assert.equal(cur?.last_type, 'found', '恢复应补一条 found 事件翻转 discard');
+  });
+
+  test('丢弃借出中的物品会自动关闭借出记录（回归）', () => {
+    const { db, home } = setup();
+    const it = createItem(db, { name: '借出去的相机', place_id: home });
+    lendItem(db, it.id, { to_person: '妈妈' });
+    assert.equal(getOpenLends(db).length, 1);
+
+    appendEvent(db, it.id, 'discard');
+
+    // getOpenLends 本来按 discard 过滤了，但 lends 表本身、stats、sync
+    // 三处没过滤。修复后 discard 会把 open lend 真正关掉，四处口径一致。
+    assert.equal(getOpenLends(db).length, 0);
+    const open = db.prepare('SELECT COUNT(*) c FROM lends WHERE item_id = ? AND returned_at IS NULL').get(it.id) as { c: number };
+    assert.equal(open.c, 0, 'lends 表里不该再留 open 记录');
+    const lendChanges = db.prepare("SELECT COUNT(*) c FROM changes WHERE entity='lend'").get() as { c: number };
+    assert.ok(lendChanges.c >= 1, '关闭借出要记 lend change 供客户端同步');
+  });
+
+  test('借出等非位置事件即使带 to_place 也不改位置（回归）', () => {
+    const { db, home } = setup();
+    const bedroom = createPlace(db, { parent_id: home, name: '卧室' });
+    const it = createItem(db, { name: '护照', place_id: home });
+
+    // 客户端若给借出事件透传了 to_place_id，位置不该被偷偷改掉
+    appendEvent(db, it.id, 'lend', { to_place: bedroom.id, note: '妈妈' });
+    const cur = db.prepare('SELECT place_id FROM item_current WHERE item_id = ?').get(it.id) as { place_id: string | null };
+    assert.equal(cur.place_id, home, '借出不改变物品物理位置');
   });
 });
 
