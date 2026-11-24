@@ -192,16 +192,34 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
   <!-- 登录 -->
   <div id="login">
     <h1>东西放哪了</h1>
-    <div class="sub">在浏览器里直接查，不用装 App</div>
+    <div class="sub" id="loginSub">在浏览器里直接查，不用装 App</div>
     <div style="height:26px"></div>
     <div class="card" style="padding:16px">
       <div style="margin-bottom:10px;font-size:12px;color:var(--muted);font-weight:600">名字</div>
       <input id="u" placeholder="你叫什么" autocomplete="username">
+
       <div style="margin:14px 0 10px;font-size:12px;color:var(--muted);font-weight:600">密码</div>
       <input id="p" type="password" placeholder="密码" autocomplete="current-password">
+
+      <!-- 注册时的邀请码（已有成员时才需要） -->
+      <div id="codeWrap" class="hide">
+        <div style="margin:14px 0 10px;font-size:12px;color:var(--muted);font-weight:600">
+          邀请码 <span style="font-weight:400">（问家里第一个注册的人要）</span>
+        </div>
+        <input id="code" placeholder="8 位邀请码" autocomplete="off" autocapitalize="characters">
+      </div>
+
       <div id="loginErr" class="banner bad hide" style="margin:14px 0 0"></div>
       <div style="height:16px"></div>
       <button id="loginBtn" style="width:100%">进去</button>
+    </div>
+
+    <div style="text-align:center;margin-top:16px">
+      <span id="switchMode" class="pathlink" style="font-size:13px">还没有账号？注册</span>
+    </div>
+
+    <div id="setupHint" class="hide" style="margin-top:14px;font-size:12px;color:var(--muted);line-height:1.6;text-align:center">
+      这是第一个账号，会成为管理员。密码至少 6 位。
     </div>
   </div>
 
@@ -294,9 +312,52 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
 
   /* ── 登录 ── */
 
+  /**
+   * 登录 / 注册两种模式
+   *
+   * mode = "login"  日常登录
+   * mode = "register" 注册新账号
+   *
+   * 首次部署时库里没有用户，注册的第一个账号自动成为管理员，
+   * 不需要邀请码；之后的成员注册要邀请码。
+   */
+  var mode = "login";
+  var stats = { initialized: false, users: 0 };
+
+  async function checkInit() {
+    try {
+      var r = await fetch("/api/auth/status");
+      stats = await r.json();
+    } catch (e) {
+      stats = { initialized: true, users: 1 };
+    }
+    // 库里没用户 → 直接进注册模式，别让用户去找登录框
+    if (!stats.initialized) setMode("register");
+    else setMode(mode);
+  }
+
+  function setMode(m) {
+    mode = m;
+    var isReg = m === "register";
+
+    $("loginSub").textContent = isReg
+      ? (stats.initialized ? "创建一个新账号" : "第一次使用，先创建管理员")
+      : "在浏览器里直接查，不用装 App";
+    $("loginBtn").textContent = isReg
+      ? (stats.initialized ? "注册并进入" : "创建并进入")
+      : "进去";
+
+    // 邀请码只在「已有用户 + 注册」时需要
+    $("codeWrap").classList.toggle("hide", !(isReg && stats.initialized));
+    $("setupHint").classList.toggle("hide", !(isReg && !stats.initialized));
+    $("switchMode").textContent = isReg ? "已有账号？登录" : "还没有账号？注册";
+    $("loginErr").classList.add("hide");
+  }
+
   async function doLogin() {
     var name = $("u").value.trim();
     var pin = $("p").value.trim();
+    var code = $("code").value.trim();
     var err = $("loginErr");
     err.classList.add("hide");
 
@@ -306,15 +367,29 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
       return;
     }
 
+    var isReg = mode === "register";
+    if (isReg && pin.length < 6) {
+      err.textContent = "密码至少 6 位";
+      err.classList.remove("hide");
+      return;
+    }
+    if (isReg && stats.initialized && !code) {
+      err.textContent = "请填写邀请码";
+      err.classList.remove("hide");
+      return;
+    }
+
     $("loginBtn").disabled = true;
     try {
-      var r = await fetch("/api/auth/login", {
+      var r = await fetch(isReg ? "/api/auth/register" : "/api/auth/login", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: name, pin: pin }),
+        body: JSON.stringify(
+          isReg ? { name: name, pin: pin, code: code } : { name: name, pin: pin }
+        ),
       });
       var d = await r.json();
-      if (!r.ok) throw new Error(d.error || "登录失败");
+      if (!r.ok) throw new Error(d.error || "失败");
       state.token = d.token;
       localStorage.setItem(TOKEN_KEY, d.token);
       enterApp();
@@ -332,6 +407,7 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
     $("app").classList.add("hide");
     $("login").classList.remove("hide");
     if (!silent) toast("已退出");
+    checkInit();
   }
 
   async function enterApp() {
@@ -737,22 +813,28 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
 
   $("loginBtn").addEventListener("click", doLogin);
   $("p").addEventListener("keydown", function (e) { if (e.key === "Enter") doLogin(); });
+  $("code").addEventListener("keydown", function (e) { if (e.key === "Enter") doLogin(); });
   $("logoutBtn").addEventListener("click", function () { logout(false); });
   $("searchBtn").addEventListener("click", doSearch);
   $("q").addEventListener("keydown", function (e) { if (e.key === "Enter") doSearch(); });
+  $("switchMode").addEventListener("click", function () {
+    setMode(mode === "login" ? "register" : "login");
+  });
   $("tabFind").addEventListener("click", function () { showTab("find"); });
   $("tabSys").addEventListener("click", function () { showTab("sys"); });
   $("refreshSys").addEventListener("click", renderSys);
   $("backupBtn").addEventListener("click", doBackup);
   $("cleanupBtn").addEventListener("click", doCleanup);
 
-  // 有旧 token 就直接进
+  // 有旧 token 就直接进；否则先看看系统初始化没有
   var saved = localStorage.getItem(TOKEN_KEY);
   if (saved) {
     state.token = saved;
     api("/auth/me")
       .then(enterApp)
       .catch(function () { logout(true); });
+  } else {
+    checkInit();
   }
 })();
 </script>

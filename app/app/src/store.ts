@@ -8,6 +8,7 @@ interface AuthState {
   aiEnabled: boolean;          // 用户可在设置里全局关掉 AI
   init: () => Promise<void>;
   login: (name: string, pin: string) => Promise<void>;
+  register: (name: string, pin: string, code?: string) => Promise<{ isFirst: boolean }>;
   logout: () => Promise<void>;
   setAiEnabled: (v: boolean) => void;
 }
@@ -39,6 +40,19 @@ export const useAuth = create<AuthState>((set) => ({
     const { setToken } = await import('./api');
     await setToken(r.token);
     set({ token: r.token, user: r.user });
+  },
+
+  /**
+   * 注册。
+   * 第一个账号自动成为管理员，之后的需要邀请码。
+   * 注册成功直接登录，不让用户再填一遍。
+   */
+  register: async (name, pin, code) => {
+    const r = await api.register(name, pin, code);
+    const { setToken } = await import('./api');
+    await setToken(r.token);
+    set({ token: r.token, user: r.user });
+    return { isFirst: r.is_first };
   },
 
   logout: async () => {

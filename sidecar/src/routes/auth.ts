@@ -1,25 +1,59 @@
+/**
+ * 注册与账号管理
+ *
+ * 设计取舍：
+ *
+ * 这个服务会暴露在家里局域网（甚至公网 IPv6）上，
+ * 如果「库里没用户时谁都能注册成 owner」，那就是把家门钥匙挂在门上——
+ * 谁先访问谁拿到管理员。
+ *
+ * 所以注册要一个**邀请码**，默认就是注册码 SETUP_CODE：
+ *  - 环境变量 SETUP_CODE 有值 → 用它
+ *  - 没设 → 启动时随机生成一个，打印在容器日志里
+ *
+ * 这样部署者（能看 docker logs 的人）天然持有邀请码，
+ * 而拿到网页地址的外人不行。
+ */
 import { Hono } from 'hono';
+import { randomBytes } from 'node:crypto';
 import type { AppEnv } from '../lib/middleware.ts';
-import { authMiddleware } from '../lib/middleware.ts';
+import { authMiddleware, ownerOnly } from '../lib/middleware.ts';
 import type { DB } from '../db/index.ts';
-import {
-  hashPin,
-  verifyPin,
-  newToken,
-  hashToken,
-  TOKEN_TTL_MS,
-} from '../lib/auth.ts';
+import { hashPin, verifyPin, newToken, hashToken, TOKEN_TTL_MS } from '../lib/auth.ts';
 import { now } from '../lib/id.ts';
-import type { AuthUser } from '../lib/middleware.ts';
-import {
-  checkLoginAllowed,
-  recordLoginFailure,
-  clearLoginFailures,
-} from '../lib/ratelimit.ts';
+import { checkLoginAllowed, recordLoginFailure, clearLoginFailures } from '../lib/ratelimit.ts';
 
 const routes = new Hono<AppEnv>();
 
-/** 取客户端 IP：优先反代传的 X-Forwarded-For 第一段 */
+/**
+ * 注册码
+ *
+ * 每次取用时读环境变量，而不是模块加载时固化成常量。
+ * 原因很实际：写死在模块顶层的话，测试里再设 process.env 就来不及了——
+ * 模块已经被 import 过了。运行期读取让配置和测试都简单。
+ *
+ * 随机值只生成一次并缓存，保证同一进程内多次读取结果一致
+ * （不然每调一次都换码，日志里打印的那个立刻失效）。
+ */
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+let cachedRandomCode: string | null = null;
+let cachedGenerated = false;
+
+export function getSetupCode(): { code: string; generated: boolean } {
+  const fromEnv = (process.env.SETUP_CODE ?? '').trim();
+  if (fromEnv) return { code: fromEnv, generated: false };
+
+  if (!cachedRandomCode) {
+    // 去掉易混字符（0/O、1/l/i），方便手抄
+    const bytes = randomBytes(8);
+    let out = '';
+    for (const b of bytes) out += CODE_ALPHABET[b % CODE_ALPHABET.length];
+    cachedRandomCode = out;
+    cachedGenerated = true;
+  }
+  return { code: cachedRandomCode, generated: cachedGenerated };
+}
+
 function clientIp(c: { req: { header: (n: string) => string | undefined } }): string {
   const xff = c.req.header('x-forwarded-for');
   if (xff) {
@@ -29,40 +63,129 @@ function clientIp(c: { req: { header: (n: string) => string | undefined } }): st
   return c.req.header('x-real-ip') ?? 'unknown';
 }
 
-/** 签发令牌，返回明文和过期时间 */
 function issueToken(db: DB, userId: number): { token: string; expires_at: number } {
   const ts = now();
   const token = newToken();
   const expiresAt = ts + TOKEN_TTL_MS;
-
   db.prepare(
     'INSERT INTO tokens (token_hash, user_id, created_at, last_seen, expires_at) VALUES (?, ?, ?, ?, ?)',
   ).run(hashToken(token), userId, ts, ts, expiresAt);
-
-  // 顺手清理该用户已过期的令牌，避免表无限增长
   db.prepare('DELETE FROM tokens WHERE user_id = ? AND expires_at < ?').run(userId, ts);
-
   return { token, expires_at: expiresAt };
 }
 
-/** 首次使用：无任何用户时，允许创建第一个 owner */
+/** 用户数。用来判断「首次注册」还是「新增家庭账号」 */
+function userCount(db: DB): number {
+  return (db.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c ?? 0;
+}
+
+/**
+ * 系统状态：客户端据此决定显示「注册」还是「登录」
+ *
+ * needs_code 用来告诉客户端要不要显示注册码输入框。
+ * 首次注册（库里没用户）不需要码——那时还没有 owner，
+ * 谁部署的谁知道地址，先让它把管理员建起来；
+ * 之后的成员注册才需要邀请码。
+ */
 routes.get('/status', (c) => {
   const db = c.get('db');
-  const row = db.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number };
-  return c.json({ initialized: (row.c ?? 0) > 0 });
+  const n = userCount(db);
+  return c.json({
+    initialized: n > 0,
+    users: n,
+    /** 是否开放给已有账号的人自己加人（要邀请码） */
+    joinable: n > 0,
+  });
 });
 
-routes.post('/setup', async (c) => {
+/**
+ * 注册
+ *
+ * 两种情形：
+ *  1. 库里一个用户都没有 → 创建 owner，不需要邀请码
+ *     （这时还没有任何账号，也不可能被「抢先注册」——部署者自己就是第一个访问的）
+ *  2. 已有用户 → 创建 member，必须提供邀请码
+ */
+routes.post('/register', async (c) => {
   const db = c.get('db');
-  const row = db.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number };
-  if ((row.c ?? 0) > 0) {
-    return c.json({ error: '系统已初始化，请直接登录' }, 400);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    name?: string;
+    pin?: string;
+    code?: string;
+  };
+
+  const name = body.name?.trim();
+  const pin = body.pin?.trim();
+  const code = body.code?.trim();
+
+  if (!name) return c.json({ error: '请填写名字' }, 400);
+  if (name.length > 30) return c.json({ error: '名字最多 30 个字' }, 400);
+  if (!pin || pin.length < 6) return c.json({ error: '密码至少 6 位' }, 400);
+  if (pin.length > 64) return c.json({ error: '密码太长了' }, 400);
+
+  const n = userCount(db);
+  const isFirst = n === 0;
+
+  // 已经不是第一个用户了 → 要邀请码
+  if (!isFirst) {
+    if (!code) return c.json({ error: '请填写邀请码' }, 400);
+    const expected = getSetupCode().code;
+    if (code.toUpperCase() !== expected.toUpperCase()) {
+      // 和登录一样按 IP 限流，避免暴力猜邀请码
+      const ip = clientIp(c);
+      const gate = checkLoginAllowed(`__invite__${ip}`, ip);
+      if (!gate.allowed) {
+        return c.json(
+          { error: `尝试次数太多了，请 ${Math.ceil((gate.retryAfterSec ?? 900) / 60)} 分钟后再试` },
+          429,
+        );
+      }
+      recordLoginFailure(`__invite__${ip}`, ip);
+      return c.json({ error: '邀请码不对' }, 403);
+    }
   }
 
+  // 名字不能重复
+  const dup = db.prepare('SELECT id FROM users WHERE name = ?').get(name) as
+    | { id: number }
+    | undefined;
+  if (dup) {
+    return c.json({ error: '这个名字已经有人用了，换一个' }, 409);
+  }
+
+  const ts = now();
+  const role = isFirst ? 'owner' : 'member';
+  const res = db
+    .prepare('INSERT INTO users (name, role, pin_hash, created_at) VALUES (?, ?, ?, ?)')
+    .run(name, role, hashPin(pin), ts);
+
+  const userId = Number(res.lastInsertRowid);
+  const issued = issueToken(db, userId);
+
+  return c.json(
+    {
+      token: issued.token,
+      expires_at: issued.expires_at,
+      user: { id: userId, name, role },
+      /** 告诉客户端这是不是第一个（管理员）账号 */
+      is_first: isFirst,
+    },
+    201,
+  );
+});
+
+/**
+ * 兼容旧的 /setup 路径
+ * 早期版本用这个，保留以免老客户端失效。
+ */
+routes.post('/setup', async (c) => {
+  const db = c.get('db');
+  if (userCount(db) > 0) {
+    return c.json({ error: '系统已初始化，请直接登录' }, 400);
+  }
   const body = (await c.req.json().catch(() => ({}))) as { name?: string; pin?: string };
   const name = body.name?.trim();
   const pin = body.pin?.trim();
-
   if (!name) return c.json({ error: '请填写名字' }, 400);
   if (name.length > 30) return c.json({ error: '名字太长了' }, 400);
   if (!pin || pin.length < 4) return c.json({ error: '密码至少 4 位' }, 400);
@@ -72,10 +195,8 @@ routes.post('/setup', async (c) => {
   const res = db
     .prepare('INSERT INTO users (name, role, pin_hash, created_at) VALUES (?, ?, ?, ?)')
     .run(name, 'owner', hashPin(pin), ts);
-
   const userId = Number(res.lastInsertRowid);
   const issued = issueToken(db, userId);
-
   return c.json({
     token: issued.token,
     expires_at: issued.expires_at,
@@ -83,12 +204,7 @@ routes.post('/setup', async (c) => {
   });
 });
 
-/**
- * 登录
- *
- * 有失败次数限制：6 位 PIN 只有 100 万种组合，
- * 不限流的话脚本几小时就能撞开。
- */
+/** 登录 */
 routes.post('/login', async (c) => {
   const db = c.get('db');
   const body = (await c.req.json().catch(() => ({}))) as { name?: string; pin?: string };
@@ -101,22 +217,18 @@ routes.post('/login', async (c) => {
     return c.json({ error: '名字或密码不对' }, 401);
   }
 
-  // 先查是否已被锁定
   const gate = checkLoginAllowed(name, ip);
   if (!gate.allowed) {
     return c.json(
-      {
-        error: `尝试次数太多了，请 ${Math.ceil((gate.retryAfterSec ?? 900) / 60)} 分钟后再试`,
-      },
+      { error: `尝试次数太多了，请 ${Math.ceil((gate.retryAfterSec ?? 900) / 60)} 分钟后再试` },
       429,
     );
   }
 
   const user = db
     .prepare('SELECT id, name, role, pin_hash FROM users WHERE name = ?')
-    .get(name) as (AuthUser & { pin_hash: string }) | undefined;
+    .get(name) as { id: number; name: string; role: 'owner' | 'member'; pin_hash: string } | undefined;
 
-  // 用户不存在和密码错误返回同样的信息，不泄露账号是否存在
   if (!user || !verifyPin(pin, user.pin_hash)) {
     const r = recordLoginFailure(name, ip);
     if (r.locked) {
@@ -146,33 +258,61 @@ routes.post('/logout', authMiddleware, (c) => {
   return c.json({ ok: true });
 });
 
-/** 退出所有设备 */
 routes.post('/logout-all', authMiddleware, (c) => {
   const db = c.get('db');
   const user = c.get('user');
   const header = c.req.header('authorization') ?? '';
   const current = hashToken(header.slice(7).trim());
-
   db.prepare('DELETE FROM tokens WHERE user_id = ? AND token_hash != ?').run(user.id, current);
   return c.json({ ok: true });
 });
 
 routes.get('/me', authMiddleware, (c) => c.json({ user: c.get('user') }));
 
+/** 家庭成员列表（owner 可见，用于管理） */
+routes.get('/users', authMiddleware, ownerOnly, (c) => {
+  const db = c.get('db');
+  const rows = db.prepare('SELECT id, name, role, created_at FROM users ORDER BY id').all();
+  return c.json({ users: rows });
+});
+
+/** 删掉某个成员（不能删自己，也不能删最后一个 owner） */
+routes.delete('/users/:id', authMiddleware, ownerOnly, (c) => {
+  const db = c.get('db');
+  const me = c.get('user');
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id)) return c.json({ error: '参数不对' }, 400);
+  if (id === me.id) return c.json({ error: '不能删自己' }, 400);
+
+  const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(id) as
+    | { id: number; role: string }
+    | undefined;
+  if (!target) return c.json({ error: '这个人不存在' }, 404);
+
+  if (target.role === 'owner') {
+    const owners = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'owner'").get() as {
+      c: number;
+    };
+    if ((owners.c ?? 0) <= 1) {
+      return c.json({ error: '至少留一个管理员' }, 400);
+    }
+  }
+
+  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  return c.json({ ok: true });
+});
+
 /** 修改密码：需要旧密码，成功后吊销其他所有会话 */
 routes.post('/change-pin', authMiddleware, async (c) => {
   const db = c.get('db');
   const user = c.get('user');
-  const body = (await c.req.json().catch(() => ({}))) as {
-    old_pin?: string;
-    new_pin?: string;
-  };
+  const body = (await c.req.json().catch(() => ({}))) as { old_pin?: string; new_pin?: string };
 
   const oldPin = body.old_pin?.trim();
   const newPin = body.new_pin?.trim();
 
   if (!oldPin || !newPin) return c.json({ error: '请填写原密码和新密码' }, 400);
-  if (newPin.length < 4) return c.json({ error: '新密码至少 4 位' }, 400);
+  if (newPin.length < 6) return c.json({ error: '新密码至少 6 位' }, 400);
   if (newPin.length > 64) return c.json({ error: '新密码太长了' }, 400);
   if (newPin === oldPin) return c.json({ error: '新密码不能和旧的一样' }, 400);
 
@@ -185,7 +325,6 @@ routes.post('/change-pin', authMiddleware, async (c) => {
 
   db.prepare('UPDATE users SET pin_hash = ? WHERE id = ?').run(hashPin(newPin), user.id);
 
-  // 改密码后让其他设备重新登录（当前设备保留）
   const header = c.req.header('authorization') ?? '';
   const current = hashToken(header.slice(7).trim());
   db.prepare('DELETE FROM tokens WHERE user_id = ? AND token_hash != ?').run(user.id, current);

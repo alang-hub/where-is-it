@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -16,13 +16,14 @@ import * as Haptics from 'expo-haptics';
 import { theme, palette } from './src/theme';
 import { PrimaryButton, GhostButton } from './src/components/ui';
 import { useAuth } from './src/store';
-import { getServerConfig, setServerConfig } from './src/api';
+import { getServerConfig, setServerConfig, describeBaseHint } from './src/api';
+import { api } from './src/api';
 
 export default function LoginScreen() {
   const dark = useColorScheme() === 'dark';
   const p = palette(dark);
   const router = useRouter();
-  const { login } = useAuth();
+  const { login, register } = useAuth();
 
   const [name, setName] = useState('');
   const [pin, setPin] = useState('');
@@ -32,6 +33,48 @@ export default function LoginScreen() {
   const [primary, setPrimary] = useState('');
   const [fallback, setFallback] = useState('');
   const [serverLoaded, setServerLoaded] = useState(false);
+
+  /** 'login' 日常登录 / 'register' 注册新账号 */
+  const [mode, setMode] = useState<'login' | 'register'>('login');
+  /** 系统里已有多少用户。0 说明还没人注册过，第一个会自动成为管理员 */
+  const [initialized, setInitialized] = useState(true);
+  /** 注册已有系统时需要邀请码 */
+  const [code, setCode] = useState('');
+
+  /**
+   * 首次进入就读一次服务器配置。
+   *
+   * 之前是「点了才读」，后果是：新装的 App 服务器地址为空，
+   * 用户填完名字密码点「进去」，请求发到空地址，报错却是
+   * 「名字或密码不对」——看起来像密码错了，实际是没配地址。
+   * 地址为空时必须主动把面板摊开，并用一句话说清楚。
+   */
+  useEffect(() => {
+    (async () => {
+      const cfg = await getServerConfig();
+      setPrimary(cfg.primary);
+      setFallback(cfg.fallback);
+      setServerLoaded(true);
+      if (!cfg.primary) setShowServer(true);
+    })();
+  }, []);
+
+  /**
+   * 探一下系统有没有账号。
+   * 没账号 → 直接切到注册模式（否则用户会到处找「注册」按钮却找不到）
+   */
+  useEffect(() => {
+    if (!serverLoaded) return;
+    (async () => {
+      try {
+        const st = await api.authStatus();
+        setInitialized(st.initialized);
+        if (!st.initialized) setMode('register');
+      } catch {
+        // 探不到（地址还没填对）就保持登录模式，让用户先解决地址问题
+      }
+    })();
+  }, [serverLoaded, primary]);
 
   async function openServerPanel() {
     if (!serverLoaded) {
@@ -49,12 +92,33 @@ export default function LoginScreen() {
       setError('名字和密码都要填');
       return;
     }
-    if (showServer) {
+
+    // 地址为空时请求会发到空字符串，报错信息会误导成密码错
+    if (!primary.trim()) {
+      setShowServer(true);
+      setError('请先填服务器地址，比如 http://192.168.6.66:8090');
+      return;
+    }
+
+    if (showServer || serverLoaded) {
       await setServerConfig(primary, fallback);
     }
+    if (mode === 'register' && pin.trim().length < 6) {
+      setError('密码至少 6 位');
+      return;
+    }
+    if (mode === 'register' && initialized && !code.trim()) {
+      setError('请填写邀请码，问家里第一个注册的人要');
+      return;
+    }
+
     setBusy(true);
     try {
-      await login(name.trim(), pin.trim());
+      if (mode === 'register') {
+        await register(name.trim(), pin.trim(), code.trim() || undefined);
+      } else {
+        await login(name.trim(), pin.trim());
+      }
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       router.replace('/home');
     } catch (e) {
@@ -103,9 +167,10 @@ export default function LoginScreen() {
             <TextInput
               value={pin}
               onChangeText={setPin}
-              placeholder="6 位数字"
+              placeholder={mode === 'register' ? '至少 6 位，字母数字都行' : '你的密码'}
               placeholderTextColor={p.textMuted}
-              keyboardType="number-pad"
+              autoCapitalize="none"
+              autoCorrect={false}
               secureTextEntry
               style={[
                 styles.input,
@@ -113,17 +178,73 @@ export default function LoginScreen() {
               ]}
             />
 
+            {/* 邀请码：只有「已有账号 + 注册新成员」时才出现 */}
+            {mode === 'register' && initialized ? (
+              <>
+                <Text style={{ fontSize: 12, fontWeight: '600', color: p.textMuted, marginTop: 6 }}>
+                  邀请码
+                </Text>
+                <TextInput
+                  value={code}
+                  onChangeText={setCode}
+                  placeholder="问家里第一个注册的人要"
+                  placeholderTextColor={p.textMuted}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  style={[
+                    styles.input,
+                    { backgroundColor: p.card, borderColor: p.border, color: p.text },
+                  ]}
+                />
+              </>
+            ) : null}
+
+            {mode === 'register' && !initialized ? (
+              <View
+                style={{
+                  backgroundColor: dark ? '#3A2A1A' : '#FDF0E4',
+                  borderRadius: 10,
+                  padding: 12,
+                  marginTop: 6,
+                }}
+              >
+                <Text style={{ fontSize: 12, color: theme.color.primary, lineHeight: 19 }}>
+                  这是第一个账号，注册后成为管理员。
+                  {'\n'}之后家人注册需要你给的邀请码（在服务器日志里）。
+                </Text>
+              </View>
+            ) : null}
+
             {error ? (
               <Text style={{ color: p.danger, fontSize: 13, marginTop: 4 }}>{error}</Text>
             ) : null}
 
             <PrimaryButton
-              label="进去"
+              label={
+                mode === 'register'
+                  ? initialized
+                    ? '注册并进入'
+                    : '创建并进入'
+                  : '进去'
+              }
               onPress={doLogin}
               loading={busy}
               dark={dark}
               style={{ marginTop: 14 }}
             />
+
+            {/* 登录 / 注册切换 */}
+            <Pressable
+              onPress={() => {
+                setMode(mode === 'login' ? 'register' : 'login');
+                setError(null);
+              }}
+              style={{ marginTop: 16, alignSelf: 'center' }}
+            >
+              <Text style={{ fontSize: 13, color: theme.color.primary }}>
+                {mode === 'login' ? '还没有账号？注册' : '已有账号？登录'}
+              </Text>
+            </Pressable>
           </View>
 
           {/* 服务器地址：默认收起，第一次用才需要填 */}
@@ -135,6 +256,20 @@ export default function LoginScreen() {
 
           {showServer ? (
             <View style={{ marginTop: 16, gap: 10 }}>
+              {!primary.trim() ? (
+                <View
+                  style={{
+                    backgroundColor: dark ? '#3A2A1A' : '#FDF0E4',
+                    borderRadius: 10,
+                    padding: 12,
+                  }}
+                >
+                  <Text style={{ fontSize: 13, color: theme.color.primary, lineHeight: 20 }}>
+                    第一次用要先填服务器地址，否则连不上——报错会显示成「名字或密码不对」。
+                    {'\n'}局域网填 http://192.168.6.66:8090 这样。
+                  </Text>
+                </View>
+              ) : null}
               <Text style={{ fontSize: 12, color: p.textMuted, lineHeight: 18 }}>
                 主地址用你的域名（需要支持 IPv6）。备用地址建议填 Tailscale 地址——
                 在外面某些网络下 IPv6 不通时，会自动切过去。
@@ -142,7 +277,7 @@ export default function LoginScreen() {
               <TextInput
                 value={primary}
                 onChangeText={setPrimary}
-                placeholder="https://shiwu.example.com"
+                placeholder="http://192.168.6.66:8090 或 https://你的域名"
                 placeholderTextColor={p.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -152,6 +287,11 @@ export default function LoginScreen() {
                   { backgroundColor: p.card, borderColor: p.border, color: p.text, fontSize: 14 },
                 ]}
               />
+              {describeBaseHint(primary) ? (
+                <Text style={{ fontSize: 12, color: theme.color.danger }}>
+                  {describeBaseHint(primary)}
+                </Text>
+              ) : null}
               <TextInput
                 value={fallback}
                 onChangeText={setFallback}

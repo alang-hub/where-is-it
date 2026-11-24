@@ -53,11 +53,56 @@ export async function setServerConfig(primary: string, fallback: string): Promis
   await AsyncStorage.removeItem(PREFERRED_AT_KEY);
 }
 
+/**
+ * 归一化服务器地址
+ *
+ * 三个要点：
+ *  1. 用户没写协议时补 https://（公网域名默认走 HTTPS）
+ *  2. **但局域网 IP / localhost / .local 补 http://**
+ *     内网部署通常只监听明文 HTTP（没有证书，也不该有），
+ *     补成 https:// 会连不上，而报错信息是「名字或密码不对」，
+ *     看起来像密码错了，完全误导排查方向。
+ *  3. 去掉尾部斜杠，避免拼出 //api/xxx
+ */
 function normalizeBase(url: string): string {
   const t = url.trim();
   if (!t) return '';
-  const withScheme = /^https?:\/\//.test(t) ? t : `https://${t}`;
+
+  const hasScheme = /^https?:\/\//i.test(t);
+  let scheme = 'https://';
+
+  if (!hasScheme) {
+    // 取出主机部分（去掉可能的路径和端口）
+    const host = (t.split('/')[0] ?? '').split(':')[0]!.toLowerCase().trim();
+
+    const isLan =
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.lan') ||
+      // 私有网段：10.x / 172.16-31.x / 192.168.x
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      // IPv6 字面量
+      /^\[?[0-9a-f:]+:[0-9a-f:]+\]?$/i.test(host);
+
+    if (isLan) scheme = 'http://';
+  }
+
+  const withScheme = hasScheme ? t : scheme + t;
   return withScheme.replace(/\/+$/, '');
+}
+
+/** 设置页的即时提示：这个地址看起来连不通时给出原因 */
+export function describeBaseHint(raw: string): string | null {
+  const t = raw.trim();
+  if (!t) return null;
+  if (/^https:\/\/(\d{1,3}\.){3}\d{1,3}(:\d+)?/i.test(t)) {
+    return '局域网 IP 一般没有证书，应该用 http:// 开头';
+  }
+  return null;
 }
 
 /* ────────────────── 令牌 ────────────────── */
@@ -271,6 +316,27 @@ export const api = {
     request<{ token: string; user: { id: number; name: string; role: string } }>('/api/auth/login', {
       method: 'POST',
       body: { name, pin },
+      anonymous: true,
+    }),
+
+  /** 系统是否已初始化。用来决定登录页显示「注册」还是「登录」 */
+  authStatus: () =>
+    request<{ initialized: boolean; users: number; joinable: boolean }>('/api/auth/status', {
+      anonymous: true,
+    }),
+
+  /**
+   * 注册
+   * 第一个注册的账号会自动成为管理员，之后的需要邀请码。
+   */
+  register: (name: string, pin: string, code?: string) =>
+    request<{
+      token: string;
+      user: { id: number; name: string; role: string };
+      is_first: boolean;
+    }>('/api/auth/register', {
+      method: 'POST',
+      body: { name, pin, code: code ?? '' },
       anonymous: true,
     }),
 

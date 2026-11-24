@@ -5,6 +5,7 @@ import { ensureRootPlace } from './lib/places.ts';
 import { hashPin } from './lib/auth.ts';
 import { now } from './lib/id.ts';
 import { mkdirSync } from 'node:fs';
+import { getSetupCode } from './routes/auth.ts';
 
 const DATA_DIR = process.env.DATA_DIR ?? './data';
 const PORT = Number(process.env.PORT ?? 3000);
@@ -17,18 +18,31 @@ setDb(db);
 
 ensureRootPlace(db);
 
-// 首次启动自动建 owner 账号（避免用户卡在“没有账号无法 setup”的鸡生蛋问题）
+/**
+ * 不再自动创建管理员账号。
+ *
+ * 原来的做法是读 .env 里的 BOOTSTRAP_NAME / BOOTSTRAP_PIN 建一个 owner。
+ * 问题在于：部署时很容易把机器本身的登录密码填进去，变成「App 密码 = NAS 密码」，
+ * 而且这个密码会一直躺在 .env 里。
+ *
+ * 现在改成首次打开页面时自己注册：库里没有用户 → 前端显示「创建管理员」表单。
+ * 见 routes/auth.ts 的 /auth/status 与 /auth/setup。
+ *
+ * 如果想恢复傻瓜式初始化，可以设置 BOOTSTRAP_NAME + BOOTSTRAP_PIN 开启（见下）。
+ */
+const bootstrapName = process.env.BOOTSTRAP_NAME?.trim();
+const bootstrapPin = process.env.BOOTSTRAP_PIN?.trim();
 const userCount = db.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number };
-if ((userCount.c ?? 0) === 0) {
-  const name = process.env.BOOTSTRAP_NAME ?? '管理员';
-  const pin = process.env.BOOTSTRAP_PIN ?? '1234';
+if ((userCount.c ?? 0) === 0 && bootstrapName && bootstrapPin) {
   db.prepare('INSERT INTO users (name, role, pin_hash, created_at) VALUES (?, ?, ?, ?)').run(
-    name,
+    bootstrapName,
     'owner',
-    hashPin(pin),
+    hashPin(bootstrapPin),
     now(),
   );
-  console.log(`[初始化] 已创建管理员「${name}」，密码「${pin}」——请登录后立刻改掉。`);
+  console.log(`[初始化] 已按 .env 创建管理员「${bootstrapName}」`);
+} else if ((userCount.c ?? 0) === 0) {
+  console.log('[初始化] 还没有任何账号 —— 打开网页或 App 注册第一个管理员即可');
 }
 
 const app = createApp({ db, dataDir: DATA_DIR });
@@ -71,6 +85,22 @@ setInterval(runCleanup, 24 * 60 * 60 * 1000).unref();
 serve({ fetch: app.fetch, port: PORT }, (info) => {
   console.log(`「东西放哪了」服务端已启动：http://0.0.0.0:${info.port}`);
   console.log(`数据目录：${DATA_DIR}`);
+
+  // 邀请码要打在日志里——这是「部署者才知道」的那把钥匙。
+  // 没设 SETUP_CODE 时这里是随机的，重启会变（已注册的账号不受影响）。
+  //
+  // 无论有没有用户都打印：注册完第一个管理员后，还得靠这个码拉家人进来。
+  const { code, generated } = getSetupCode();
+  const n = (db.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c ?? 0;
+  console.log('──────────────────────────────────────');
+  if (n === 0) {
+    console.log('还没有任何账号。打开网页注册第一个管理员即可（不需要邀请码）。');
+  }
+  console.log(`家庭成员注册邀请码：${code}`);
+  if (generated) {
+    console.log('（每次重启会变。想固定就设 SETUP_CODE 环境变量）');
+  }
+  console.log('──────────────────────────────────────');
 });
 
 const shutdown = () => {
