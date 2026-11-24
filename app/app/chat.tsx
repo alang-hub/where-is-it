@@ -73,7 +73,6 @@ export default function ChatScreen() {
   const [messages, setMessages] = useState<Message[]>([GREETING]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
 
   /** 从首页搜索框带问题进来时，进门就直接问，不用再点一次发送 */
   const autoAsked = useRef(false);
@@ -112,7 +111,6 @@ export default function ChatScreen() {
     const q = (raw ?? input).trim();
     if (!q || busy) return;
 
-    setErr(null);
     setInput('');
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
@@ -156,7 +154,6 @@ export default function ChatScreen() {
         /* 本地也失败就保持原始错误信息 */
       }
 
-      setErr(fallbackText);
       setMessages((ms) => [
         ...ms,
         {
@@ -175,7 +172,6 @@ export default function ChatScreen() {
   function resetChat() {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setMessages([GREETING]);
-    setErr(null);
     setInput('');
   }
 

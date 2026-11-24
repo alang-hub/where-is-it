@@ -85,17 +85,25 @@ export default function HomeScreen() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      // 在线优先，失败自动回落本地缓存
-      const [treeData, itemsRes, st] = await Promise.all([
+      // 在线优先，失败自动回落本地缓存。
+      // 这里只要一次 items 请求：缓存层和列表用的是同一份数据，
+      // 之前 loadItems 和 api.items 各发一次，等于每次进首页双倍流量。
+      const [treeData, page, st] = await Promise.all([
         loadPlaces(),
-        loadItems({ limit: 30 }),
+        api.items({ limit: 30 }).catch(() => null),
         api.stats().catch(() => null),
       ]);
+
       setTree(treeData);
-      // loadItems 不带游标，这里多要一次带游标的，为了能继续往下翻
-      const page = await api.items({ limit: 30 }).catch(() => null);
-      setItems(itemsRes.items);
-      setCursor(page?.next_cursor ?? null);
+      if (page) {
+        setItems(page.items);
+        setCursor(page.next_cursor);
+      } else {
+        // 接口不通 → 走本地缓存，至少还能看见东西在哪
+        const cached = await loadItems({ limit: 30 });
+        setItems(cached.items);
+        setCursor(null);
+      }
       if (st) setStats({ items: st.items, places: st.places, open_lends: st.open_lends });
     } catch (e) {
       setError(e instanceof Error ? e.message : '加载失败');
