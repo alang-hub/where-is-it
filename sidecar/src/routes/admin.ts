@@ -213,7 +213,10 @@ routes.get('/admin/backup', async (c) => {
   const db = c.get('db');
   const dataDir = c.get('dataDir');
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-  const tmp = join(dataDir, `.backup-${stamp}.db`);
+  // 加随机后缀：stamp 只精确到秒，两个设备/标签页同一秒点备份会拿到同一个
+  // 临时路径，先完成的那个把文件 unlink 掉，另一个就 500 或读到半截文件。
+  // VACUUM INTO 要求目标文件独占，路径必须每次唯一。
+  const tmp = join(dataDir, `.backup-${stamp}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.db`);
 
   try {
     await unlink(tmp).catch(() => undefined);

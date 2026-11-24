@@ -208,6 +208,22 @@ describe('部署自检', () => {
     assert.equal(leftovers.length, 0, `临时备份文件没清掉：${leftovers.join(',')}`);
   });
 
+  test('并发两次备份互不干扰，各自返回完整可用的库', async () => {
+    // 之前临时文件名只精确到秒，两次并发拿到同一个路径：
+    // 先完成的 unlink 掉对方正在写的文件 → 500 或读到半截备份。
+    const [a, b] = await Promise.all([
+      req('GET', '/api/admin/backup'),
+      req('GET', '/api/admin/backup'),
+    ]);
+    assert.equal(a.status, 200, '并发备份 A 应成功');
+    assert.equal(b.status, 200, '并发备份 B 应成功');
+
+    for (const r of [a, b]) {
+      const buf = Buffer.from(await r.res.arrayBuffer());
+      assert.ok(buf.subarray(0, 15).toString('latin1').startsWith('SQLite format 3'), '并发备份也必须完整');
+    }
+  });
+
   test('手动清理返回各项计数', async () => {
     db.prepare('INSERT INTO op_log (op_id, kind, result, applied_at) VALUES (?,?,?,?)').run(
       'old-op',
