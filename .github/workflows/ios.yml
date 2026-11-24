@@ -60,14 +60,23 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_ENTITLEMENTS="" \
-            ENABLE_BITCODE=NO 2>&1 | tee build.log | tail -100
+            ENABLE_BITCODE=NO 2>&1 | tee build.log | tail -400
 
           # 构建失败就把关键错误捞出来，免得只看到一片日志
           if [ ! -d build/App.xcarchive ]; then
             echo "::error::archive 没有生成"
-            grep -iE "error:|fatal error|The following build commands failed" build.log | head -40 || true
+            grep -inE "error:|fatal error|The following build commands failed|\\*\\* ARCHIVE FAILED" build.log | head -60 || true
             exit 1
           fi
+
+      # 失败时把完整编译日志存下来，否则 GitHub 日志被 tail 截断后看不到根因
+      - name: 上传编译日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: app/ios/build.log
+          retention-days: 7
 
       - name: 打包成未签名 IPA
         working-directory: app/ios
