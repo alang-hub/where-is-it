@@ -13,12 +13,16 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 # 数据目录（挂载卷）
 #
-# 顺带把脚本里的 CRLF 去掉：如果这个仓库在 Windows 上 checkout
-# （core.autocrlf=true），sh 脚本会变成 CRLF 结尾，容器里直接报
-# "bad interpreter: no such file or directory"，而且错误信息完全不提换行符。
+# 这里做三件事，都是被真实部署坑出来的：
+#  1. 去掉 CRLF。仓库在 Windows 上 checkout 后 sh 脚本会变成 CRLF 结尾，
+#     容器里报 "bad interpreter"，错误信息完全不提换行符，很难查。
+#  2. 显式 chmod 755。如果构建上下文里的文件权限是 0（用某些 SFTP 客户端
+#     上传时会发生），COPY 进来后再 chmod +x 只会得到 ---x--x--x，
+#     连读都不行，报 Permission denied。
+#  3. 属主归 app。
 RUN mkdir -p /data/photos \
   && sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
-  && chmod +x /usr/local/bin/docker-entrypoint.sh
+  && chmod 755 /usr/local/bin/docker-entrypoint.sh
 ENV DATA_DIR=/data
 ENV PORT=3000
 ENV NODE_ENV=production
