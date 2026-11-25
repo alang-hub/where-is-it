@@ -2,7 +2,7 @@
   "expo": {
     "name": "东西放哪了",
     "slug": "where-is-it",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "orientation": "portrait",
     "scheme": "whereisit",
     "userInterfaceStyle": "automatic",
@@ -11,7 +11,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.local.whereisit",
-      "buildNumber": "1",
+      "buildNumber": "2",
       "deploymentTarget": "16.4",
       "infoPlist": {
         "NSCameraUsageDescription": "拍照记录东西放在哪里。",

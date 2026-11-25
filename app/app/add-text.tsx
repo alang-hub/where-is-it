@@ -11,27 +11,30 @@ import {
   Alert,
   Modal,
   Platform,
+  Image,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
+import * as ImagePicker from 'expo-image-picker';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { theme, palette, CATEGORIES } from './src/theme';
 import { PrimaryButton, GhostButton, Divider, SectionTitle } from './src/components/ui';
 import { api } from './src/api';
 import { usePlaces, useAuth } from './src/store';
+import { preparePhoto } from './src/photo';
 import { useSpeech, splitSpokenItems, guessCategory } from './src/speech';
 
 /**
- * 纯文字录入
+ * 文字优先录入，可选拍照留底
  *
- * 这个页面存在的理由：不是什么时候都能拍照。
+ * 用户要的顺序是：先写清楚「什么东西、放在哪里」，再拍一张现场照片。
+ * 所以这个页面不经过 AI 相机，先把名称和位置写下来，最后一步才打开系统相机。
+ *
+ * 同时它仍然是不需要相机权限的纯文字入口：
  *  - 东西已经在手上，只想记一句「备用钥匙在玄关鞋柜」
  *  - 相机坏了、没权限、或者不想给权限
- *  - 已经在电脑/AI 那里查到了名字，只想快速录一行
  *  - 批量录清单时一行行打字比拍几十张照片快
- *
- * 所以它是独立入口，不经过相机、不需要相机权限。
  */
 
 const LAST_PLACE_KEY = 'scan.last_place_id';
@@ -65,6 +68,8 @@ export default function AddTextScreen() {
   const [placePickerOpen, setPlacePickerOpen] = useState(false);
   const [catPickerFor, setCatPickerFor] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [photo, setPhoto] = useState<{ uri: string; name: string; type: string } | null>(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   /** 提交锁：setBusy 是异步 state，连点两下会在同一渲染批次里都放行 */
   const submitLock = useRef(false);
@@ -136,6 +141,37 @@ export default function AddTextScreen() {
   const validRows = rows.filter((r) => r.name.trim());
   const currentPlace = flat.find((f) => f.id === placeId);
 
+  /**
+   * 打字之后再拍照留底。
+   *
+   * 这里用系统相机而不是自建扫码页：用户已经知道自己要记什么，
+   * 只需要一张现场照片，不需要 AI 识别和连续拍一柜子东西。
+   */
+  async function takePhoto() {
+    if (photoBusy) return;
+    setPhotoBusy(true);
+    try {
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('没有相机权限', '去系统设置里允许「东西放哪了」使用相机，或者先不拍照直接入库。');
+        return;
+      }
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        quality: 0.9,
+        allowsEditing: false,
+      });
+      if (result.canceled || !result.assets[0]) return;
+      const file = await preparePhoto(result.assets[0].uri, 'record');
+      setPhoto(file);
+      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    } catch (e) {
+      Alert.alert('拍照失败', e instanceof Error ? e.message : '可以重试，或者先不拍照入库');
+    } finally {
+      setPhotoBusy(false);
+    }
+  }
+
   async function submit() {
     if (submitLock.current) return;
     if (!placeId || !flat.some((f) => f.id === placeId)) {
@@ -149,6 +185,7 @@ export default function AddTextScreen() {
     }
 
     const count = validRows.length;
+    const hasPhoto = Boolean(photo);
     // 一次提交一个批次幂等键：在线请求超时/切备用地址时服务端据此去重；
     // 如果请求实际上已经成功、只是响应丢了，转进离线队列后也能凭它认领已建的物品。
     const requestId = `text-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -169,12 +206,14 @@ export default function AddTextScreen() {
         await api.createItems({
           items: payload,
           place_id: placeId,
+          photo: photo ?? undefined,
           request_id: requestId,
         });
         await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
 
         // 连续录入：清空但保留位置，方便接着记下一批
         setRows([newRow()]);
+        setPhoto(null);
         Alert.alert('记下了', `已把 ${count} 件放进「${currentPlace?.path ?? ''}」。`, [
           { text: '继续记', style: 'default' },
           { text: '回首页', onPress: () => router.back() },
@@ -206,10 +245,12 @@ export default function AddTextScreen() {
         await useSync.getState().refreshPending();
 
         setRows([newRow()]);
+        setPhoto(null);
         await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
         Alert.alert(
           '已记下了',
-          `现在连不上服务器，这 ${count} 件已经存到本机，联网后会自动同步。`,
+          `现在连不上服务器，这 ${count} 件已经存到本机，联网后会自动同步。` +
+            (hasPhoto ? '\n\n照片需要联网上传，这一张没有保存；联网后可以到物品详情里补拍。' : ''),
           [
             { text: '继续记', style: 'default' },
             { text: '回首页', onPress: () => router.back() },
@@ -233,17 +274,9 @@ export default function AddTextScreen() {
         <Pressable onPress={() => router.back()} hitSlop={12} style={({ pressed }) => ({ opacity: pressed ? 0.5 : 1 })}>
           <Text style={{ fontSize: 22, color: p.text }}>‹</Text>
         </Pressable>
-        <Text style={{ fontSize: 17, fontWeight: '600', color: p.text, marginLeft: 6 }}>手动记一笔</Text>
+        <Text style={{ fontSize: 17, fontWeight: '600', color: p.text, marginLeft: 6 }}>记东西</Text>
         <View style={{ flex: 1 }} />
-        <Pressable
-          onPress={() =>
-            router.replace(placeId ? { pathname: '/scan', params: { place_id: placeId } } : '/scan')
-          }
-          hitSlop={10}
-          style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1, flexDirection: 'row', alignItems: 'center' })}
-        >
-          <Text style={{ fontSize: 15, color: p.primary }}>📷 改拍照</Text>
-        </Pressable>
+        <Text style={{ fontSize: 12, color: p.textMuted }}>先写是什么、放哪，再拍照</Text>
       </View>
 
       <ScrollView contentContainerStyle={{ paddingBottom: 130 }} keyboardShouldPersistTaps="handled">
@@ -427,6 +460,65 @@ export default function AddTextScreen() {
               : '这台设备不支持语音识别，直接打字也一样。'}
             {aiEnabled ? ' 手动或语音录入都不调用 AI，不产生费用。' : ''}
           </Text>
+        </View>
+
+        {/* 文字填完之后再拍照留底，符合「先说清楚，再补一张现场图」的录入手感 */}
+        <View style={{ paddingHorizontal: 20, marginTop: 24 }}>
+          <SectionTitle
+            dark={dark}
+            right={
+              <Text style={{ fontSize: 12, color: p.textMuted }}>
+                {photo ? '已附照片' : '选填'}
+              </Text>
+            }
+          >
+            拍照记录
+          </SectionTitle>
+
+          <Pressable
+            onPress={takePhoto}
+            disabled={photoBusy}
+            style={({ pressed }) => [
+              styles.photoBox,
+              { backgroundColor: p.card, borderColor: p.border, opacity: photoBusy ? 0.6 : pressed ? 0.75 : 1 },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel={photo ? '重拍照片' : '拍照记录'}
+          >
+            {photo ? (
+              <Image source={{ uri: photo.uri }} style={styles.photoPreview} resizeMode="cover" />
+            ) : (
+              <View style={{ alignItems: 'center', justifyContent: 'center', paddingVertical: 26 }}>
+                {photoBusy ? (
+                  <ActivityIndicator size="small" color={p.primary} />
+                ) : (
+                  <Text style={{ fontSize: 26 }}>📷</Text>
+                )}
+                <Text style={{ fontSize: 14, color: p.text, marginTop: 7 }}>
+                  {photoBusy ? '正在打开相机…' : '拍一张现场照片'}
+                </Text>
+                <Text style={{ fontSize: 11, color: p.textMuted, marginTop: 4 }}>
+                  先填好上面的名称和位置，再拍这里
+                </Text>
+              </View>
+            )}
+            {photoBusy && photo ? (
+              <View style={[StyleSheet.absoluteFill, { alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.25)' }]}>
+                <ActivityIndicator color="#FFF" />
+              </View>
+            ) : null}
+          </Pressable>
+
+          {photo ? (
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+              <GhostButton label="重拍" onPress={takePhoto} disabled={photoBusy} dark={dark} style={{ flex: 1, height: 44 }} />
+              <GhostButton label="移除照片" onPress={() => setPhoto(null)} disabled={photoBusy} dark={dark} style={{ flex: 1, height: 44 }} />
+            </View>
+          ) : (
+            <Text style={{ fontSize: 11, color: p.textMuted, marginTop: 8, lineHeight: 17 }}>
+              照片会附给这一批的每一件；不拍也能直接入库。
+            </Text>
+          )}
         </View>
       </ScrollView>
 
@@ -613,6 +705,16 @@ const styles = StyleSheet.create({
     borderRadius: theme.radius.sm,
     borderWidth: StyleSheet.hairlineWidth,
     marginBottom: 10,
+  },
+  photoBox: {
+    borderRadius: theme.radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    minHeight: 120,
+  },
+  photoPreview: {
+    width: '100%',
+    height: 190,
   },
   pulseDot: {
     width: 8,

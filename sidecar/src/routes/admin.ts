@@ -14,7 +14,8 @@ import { authMiddleware, ownerOnly } from '../lib/middleware.ts';
 import { statfs, stat, readdir, unlink, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tableSizes } from '../lib/cleanup.ts';
-import { aiLoad, loadAiConfig, checkDailyQuota } from '../lib/ai.ts';
+import { aiLoad, loadAiConfigForDb, checkDailyQuota, saveAiConfigOverrides } from '../lib/ai.ts';
+import { readJsonObject } from '../lib/params.ts';
 import { now } from '../lib/id.ts';
 
 const routes = new Hono<AppEnv>();
@@ -149,7 +150,7 @@ async function fileSize(path: string): Promise<number | null> {
 routes.get('/admin/system', async (c) => {
   const db = c.get('db');
   const dataDir = c.get('dataDir');
-  const cfg = loadAiConfig();
+  const cfg = loadAiConfigForDb(db);
 
   const dbPath = process.env.DB_PATH ?? join(dataDir, 'sidecar.db');
   const [dbBytes, walBytes, photos, disk, writable] = await Promise.all([
@@ -198,6 +199,81 @@ routes.get('/admin/system', async (c) => {
       load: aiLoad(),
     },
     sqlite: { version: sqliteVersion, journal_mode: 'WAL' },
+  });
+});
+
+/**
+ * 设置页读取 AI 接口状态。
+ * 只返回掩码，绝不回显完整 key；家人手机上即使打开设置页也拿不到原文。
+ */
+routes.get('/admin/ai-config', (c) => {
+  const cfg = loadAiConfigForDb(c.get('db'));
+  return c.json({
+    configured: Boolean(cfg.apiKey),
+    key_masked: maskKey(cfg.apiKey),
+    base_url: cfg.baseUrl,
+    vision_model: cfg.visionModel,
+    chat_model: cfg.chatModel,
+    daily_limit: cfg.dailyLimit,
+  });
+});
+
+/**
+ * 设置 AI API Key / 兼容端点。
+ *
+ * 只允许 owner 改；key 存在 NAS 的 SQLite 里，不随备份以外的通道外泄。
+ * 空字符串表示清除覆盖，重新使用 deploy/.env 里的配置。
+ */
+routes.put('/admin/ai-config', async (c) => {
+  const body = (await readJsonObject(c.req)) as {
+    api_key?: unknown;
+    base_url?: unknown;
+    daily_limit?: unknown;
+    clear_key?: unknown;
+  };
+
+  const patch: { apiKey?: string; baseUrl?: string; dailyLimit?: number } = {};
+
+  if (body.clear_key === true) patch.apiKey = '';
+  if (body.api_key !== undefined) {
+    if (typeof body.api_key !== 'string') return c.json({ error: 'API Key 必须是文本' }, 400);
+    const key = body.api_key.trim();
+    if (key.length > 512) return c.json({ error: 'API Key 太长了' }, 400);
+    // 留空 = 不改已有配置；要清空请用 clear_key
+    if (key) patch.apiKey = key;
+  }
+
+  if (body.base_url !== undefined) {
+    if (typeof body.base_url !== 'string') return c.json({ error: '接口地址必须是文本' }, 400);
+    const base = body.base_url.trim();
+    if (base.length > 500) return c.json({ error: '接口地址太长了' }, 400);
+    if (base && !/^https?:\/\//i.test(base)) {
+      return c.json({ error: '接口地址要以 http:// 或 https:// 开头' }, 400);
+    }
+    patch.baseUrl = base;
+  }
+
+  if (body.daily_limit !== undefined) {
+    if (typeof body.daily_limit !== 'number' || !Number.isFinite(body.daily_limit)) {
+      return c.json({ error: '每日额度必须是数字' }, 400);
+    }
+    patch.dailyLimit = Math.max(0, Math.trunc(body.daily_limit));
+  }
+
+  if (Object.keys(patch).length === 0) {
+    return c.json({ error: '没有要保存的配置' }, 400);
+  }
+
+  saveAiConfigOverrides(c.get('db'), patch);
+  const cfg = loadAiConfigForDb(c.get('db'));
+  return c.json({
+    ok: true,
+    configured: Boolean(cfg.apiKey),
+    key_masked: maskKey(cfg.apiKey),
+    base_url: cfg.baseUrl,
+    vision_model: cfg.visionModel,
+    chat_model: cfg.chatModel,
+    daily_limit: cfg.dailyLimit,
   });
 });
 

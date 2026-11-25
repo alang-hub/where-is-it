@@ -753,8 +753,8 @@ export const ADMIN_HTML = /* html */ `<!DOCTYPE html>
         html += kv("影响", "拍照不会自动识别名字，问答只做关键词检索");
         html += kv(
           "怎么配",
-          "<span class='chip'>AI_API_KEY</span> 写进 <span class='chip'>deploy/.env</span>，" +
-            "再 <span class='chip'>docker compose up -d</span>",
+          "App 设置 → AI → AI 接口密钥（owner）；或把 <span class='chip'>AI_API_KEY</span> 写进 " +
+            "<span class='chip'>deploy/.env</span> 后重启容器",
         );
       }
       html += "</div>";

@@ -20,6 +20,7 @@ import { openDb, setDb } from '../src/db/index.ts';
 import { ensureRootPlace, createPlace } from '../src/lib/places.ts';
 import { createItem, appendEvent, getItem } from '../src/lib/items.ts';
 import { sha256 } from '../src/lib/auth.ts';
+import { loadAiConfigForDb, readAiConfigOverrides } from '../src/lib/ai.ts';
 import { createApp } from '../src/app.ts';
 
 function freshDb() {
@@ -335,6 +336,51 @@ describe('在线建单幂等（回归）', () => {
         .prepare('SELECT COUNT(*) AS c FROM items WHERE deleted_at IS NULL')
         .get() as { c: number };
       assert.equal(count.c, 2, '补发不能把乙再建一遍');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('AI 接口配置（设置页）', () => {
+  test('owner 保存 Key 后接口只回显掩码，配置写入 settings 表并立即可读', async () => {
+    const { db } = freshDb();
+    const dir = tempDir();
+    try {
+      const server = createApp({ db, dataDir: dir });
+      const token = await freshUser(server);
+      const fullKey = 'sk-1234567890abcdef';
+
+      const before = await call(server, 'GET', '/api/admin/ai-config', undefined, token);
+      assert.equal(before.status, 200);
+
+      const saved = await call(
+        server,
+        'PUT',
+        '/api/admin/ai-config',
+        { api_key: fullKey, base_url: 'https://example.com/v1' },
+        token,
+      );
+      assert.equal(saved.status, 200);
+      assert.equal(saved.json.configured, true);
+      assert.equal(saved.json.base_url, 'https://example.com/v1');
+      assert.ok(!JSON.stringify(saved.json).includes(fullKey), '完整 Key 绝不能回显');
+
+      const row = db
+        .prepare("SELECT value FROM settings WHERE key = 'ai_config'")
+        .get() as { value: string } | undefined;
+      assert.ok(row, '配置应写入 settings 表');
+      assert.ok(row!.value.includes(fullKey), '数据库里保存的是完整 Key，供服务端调用');
+
+      const cfg = loadAiConfigForDb(db, {} as NodeJS.ProcessEnv);
+      assert.equal(cfg.apiKey, fullKey);
+      assert.equal(cfg.baseUrl, 'https://example.com/v1');
+
+      const cleared = await call(server, 'PUT', '/api/admin/ai-config', { clear_key: true }, token);
+      assert.equal(cleared.status, 200);
+      const afterClear = readAiConfigOverrides(db);
+      assert.equal(afterClear.apiKey, undefined, '清除 Key 后应回落到部署环境变量');
+      assert.equal(afterClear.baseUrl, 'https://example.com/v1', '清 Key 不应顺手清掉接口地址');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

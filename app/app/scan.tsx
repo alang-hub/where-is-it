@@ -15,7 +15,6 @@ import {
   Alert,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import * as ImageManipulator from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -24,6 +23,7 @@ import { theme, palette } from './src/theme';
 import { PrimaryButton, GhostButton } from './src/components/ui';
 import { DraftItemRow } from './src/components/DraftItemRow';
 import { useDraft, useAuth, usePlaces } from './src/store';
+import { preparePhoto } from './src/photo';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const { height: SCREEN_H } = Dimensions.get('window');
@@ -32,18 +32,7 @@ const { height: SCREEN_H } = Dimensions.get('window');
 const LAST_PLACE_KEY = 'scan.last_place_id';
 
 /** 本地压到 1600px：上传快、省钱、不占 NAS 磁盘 */
-async function shrink(uri: string): Promise<{ uri: string; name: string; type: string }> {
-  const manipulated = await ImageManipulator.manipulateAsync(
-    uri,
-    [{ resize: { width: 1600 } }],
-    { compress: 0.8, format: ImageManipulator.SaveFormat.WEBP },
-  );
-  return {
-    uri: manipulated.uri,
-    name: `scan-${Date.now()}.webp`,
-    type: 'image/webp',
-  };
-}
+const shrink = (uri: string) => preparePhoto(uri, 'scan');
 
 /**
  * 拍照入库 —— 整个应用最关键的页面。

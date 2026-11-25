@@ -92,24 +92,28 @@ export function GhostButton({
   onPress,
   dark = false,
   danger = false,
+  disabled = false,
   style,
 }: {
   label: string;
   onPress: () => void;
   dark?: boolean;
   danger?: boolean;
+  disabled?: boolean;
   style?: object;
 }) {
   const p = palette(dark);
   return (
     <Pressable
       onPress={onPress}
+      disabled={disabled}
       style={({ pressed }) => [
         styles.ghostBtn,
-        { opacity: pressed ? 0.6 : 1, borderColor: p.border },
+        { opacity: disabled ? 0.4 : pressed ? 0.6 : 1, borderColor: p.border },
         style,
       ]}
       accessibilityRole="button"
+      accessibilityState={{ disabled }}
     >
       <Text style={{ color: danger ? p.danger : p.text, fontSize: 15, fontWeight: '500' }}>
         {label}

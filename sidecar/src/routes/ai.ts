@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { AppEnv } from '../lib/middleware.ts';
 import { authMiddleware, ownerOnly } from '../lib/middleware.ts';
 import {
-  loadAiConfig,
+  loadAiConfigForDb,
   recognize,
   translateQuery,
   composeAnswer,
@@ -43,7 +43,7 @@ function parseCachedPayload(raw: string): Record<string, unknown> | null {
  */
 routes.post('/ai/recognize', async (c) => {
   const db = c.get('db');
-  const cfg = loadAiConfig();
+  const cfg = loadAiConfigForDb(db);
 
   const contentType = c.req.header('content-type') ?? '';
   if (!contentType.includes('multipart/form-data')) {
@@ -110,7 +110,7 @@ routes.post('/ai/recognize', async (c) => {
  */
 routes.post('/ai/ask', async (c) => {
   const db = c.get('db');
-  const cfg = loadAiConfig();
+  const cfg = loadAiConfigForDb(db);
   const body = (await readJsonObject(c.req)) as { q?: string };
   // trimmed 会挡住「q 传了数字/对象」这类类型错误：
   // 直接 body.q?.trim() 在 q=123 时是 TypeError → 500，
@@ -223,7 +223,7 @@ routes.post('/ai/ask', async (c) => {
  */
 routes.post('/ai/chat', async (c) => {
   const db = c.get('db');
-  const cfg = loadAiConfig();
+  const cfg = loadAiConfigForDb(db);
 
   const body = (await readJsonObject(c.req)) as {
     q?: string;

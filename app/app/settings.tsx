@@ -49,6 +49,18 @@ export default function SettingsScreen() {
 
   const [stats, setStats] = useState<{ items: number; places: number; open_lends: number; lost: number } | null>(null);
   const [aiStats, setAiStats] = useState<AiStats | null>(null);
+  const [aiConfig, setAiConfig] = useState<{
+    configured: boolean;
+    key_masked: string | null;
+    base_url: string;
+    vision_model: string;
+    chat_model: string;
+    daily_limit: number;
+  } | null>(null);
+  const [aiConfigOpen, setAiConfigOpen] = useState(false);
+  const [aiKey, setAiKey] = useState('');
+  const [aiBase, setAiBase] = useState('');
+  const [aiSaving, setAiSaving] = useState(false);
   const [lends, setLends] = useState<OpenLend[]>([]);
   const [serverOpen, setServerOpen] = useState(false);
   const [primary, setPrimary] = useState('');
@@ -164,9 +176,18 @@ export default function SettingsScreen() {
         api.aiStats()
           .then((v) => { if (gen === loadGen.current) setAiStats(v); })
           .catch(() => {});
+        api.aiConfig()
+          .then((v) => {
+            if (gen !== loadGen.current) return;
+            setAiConfig(v);
+            setAiBase(v.base_url);
+          })
+          .catch(() => {});
       } else {
         // 从 owner 降级（或换账号）后，旧的 owner AI 统计不能继续挂在页面上
         setAiStats(null);
+        setAiConfig(null);
+        setAiConfigOpen(false);
       }
     } catch {
       /* 设置页拉不到数据不阻塞使用 */
@@ -193,6 +214,65 @@ export default function SettingsScreen() {
     setServerOpen(false);
     Alert.alert('已保存', '地址切换即刻生效。');
     load();
+  }
+
+  async function saveAiSettings() {
+    const key = aiKey.trim();
+    const base = aiBase.trim();
+    const baseChanged = base !== (aiConfig?.base_url ?? '').trim();
+    if (!key && !baseChanged) {
+      Alert.alert('没有改动', '填一个 API Key，或者修改接口地址后再保存。');
+      return;
+    }
+
+    setAiSaving(true);
+    try {
+      const r = await api.saveAiConfig({
+        api_key: key || undefined,
+        base_url: baseChanged ? base : undefined,
+      });
+      setAiConfig(r);
+      setAiBase(r.base_url);
+      setAiKey('');
+      Alert.alert(
+        'AI 接口已保存',
+        r.configured
+          ? '拍照识别和问答会立即使用 NAS 上保存的新配置。'
+          : '还没配置 API Key；AI 识别会继续走手动填写。',
+      );
+    } catch (e) {
+      Alert.alert('保存失败', e instanceof Error ? e.message : '未知错误');
+    } finally {
+      setAiSaving(false);
+    }
+  }
+
+  function confirmClearAiKey() {
+    Alert.alert(
+      '清除 App 里保存的 AI Key？',
+      '清除后会回落到部署时 deploy/.env 里的 AI_API_KEY；如果那边也没配，AI 识别就不能用。',
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '清除',
+          style: 'destructive',
+          onPress: async () => {
+            setAiSaving(true);
+            try {
+              const r = await api.saveAiConfig({ clear_key: true });
+              setAiConfig(r);
+              setAiBase(r.base_url);
+              setAiKey('');
+              Alert.alert('已清除', r.configured ? '当前仍在使用服务器环境变量里的 Key。' : '现在没有可用的 AI Key。');
+            } catch (e) {
+              Alert.alert('清除失败', e instanceof Error ? e.message : '未知错误');
+            } finally {
+              setAiSaving(false);
+            }
+          },
+        },
+      ],
+    );
   }
 
   async function addRoom() {
@@ -303,6 +383,100 @@ export default function SettingsScreen() {
                 trackColor={{ true: p.primary, false: dark ? '#3A342A' : '#E7E2DB' }}
               />
             </View>
+
+            {user?.role === 'owner' ? (
+              <>
+                <Divider dark={dark} />
+
+                <Pressable
+                  onPress={() => setAiConfigOpen((v) => !v)}
+                  style={({ pressed }) => ({ padding: 14, opacity: pressed ? 0.6 : 1 })}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ fontSize: 14, color: p.text }}>AI 接口密钥</Text>
+                      <Text style={{ fontSize: 11, color: p.textMuted, marginTop: 3, lineHeight: 16 }}>
+                        {aiConfig?.configured
+                          ? `已配置 ${aiConfig.key_masked ?? ''}，全家共用`
+                          : '未配置，拍照后只能手动填名称'}
+                      </Text>
+                    </View>
+                    <Text style={{ fontSize: 12, color: p.primary }}>{aiConfigOpen ? '收起' : '设置'}</Text>
+                  </View>
+                </Pressable>
+
+                {aiConfigOpen ? (
+                  <>
+                    <Divider dark={dark} />
+                    <View style={{ padding: 14, gap: 10 }}>
+                      <Text style={{ fontSize: 11, color: p.textMuted, lineHeight: 17 }}>
+                        Key 只保存在 NAS 的数据库里，接口只回显掩码，不会下发到家人手机。
+                        {'\n'}留空表示不改已有 Key；换 Key 后立即生效，不需要重启容器。
+                      </Text>
+                      <TextInput
+                        value={aiKey}
+                        onChangeText={setAiKey}
+                        placeholder={
+                          aiConfig?.configured
+                            ? `已配置 ${aiConfig.key_masked ?? ''}，留空不改`
+                            : 'sk-... / 阿里云百炼 DashScope Key'
+                        }
+                        placeholderTextColor={p.textMuted}
+                        secureTextEntry
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        style={{
+                          height: 44,
+                          borderRadius: theme.radius.sm,
+                          borderWidth: StyleSheet.hairlineWidth,
+                          borderColor: p.border,
+                          paddingHorizontal: 12,
+                          fontSize: 13,
+                          color: p.text,
+                          backgroundColor: dark ? '#2A251D' : '#FAF8F5',
+                        }}
+                      />
+                      <TextInput
+                        value={aiBase}
+                        onChangeText={setAiBase}
+                        placeholder="接口地址（可选，默认阿里云百炼兼容端点）"
+                        placeholderTextColor={p.textMuted}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        style={{
+                          height: 44,
+                          borderRadius: theme.radius.sm,
+                          borderWidth: StyleSheet.hairlineWidth,
+                          borderColor: p.border,
+                          paddingHorizontal: 12,
+                          fontSize: 13,
+                          color: p.text,
+                          backgroundColor: dark ? '#2A251D' : '#FAF8F5',
+                        }}
+                      />
+                      <View style={{ flexDirection: 'row', gap: 8 }}>
+                        <PrimaryButton
+                          label="保存 AI 配置"
+                          onPress={saveAiSettings}
+                          loading={aiSaving}
+                          dark={dark}
+                          style={{ flex: 1, height: 44 }}
+                        />
+                        {aiConfig?.configured ? (
+                          <GhostButton
+                            label="清除 Key"
+                            onPress={confirmClearAiKey}
+                            disabled={aiSaving}
+                            dark={dark}
+                            style={{ width: 96, height: 44 }}
+                          />
+                        ) : null}
+                      </View>
+                    </View>
+                  </>
+                ) : null}
+              </>
+            ) : null}
 
             <Divider dark={dark} />
 

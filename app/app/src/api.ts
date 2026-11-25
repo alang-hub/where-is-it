@@ -638,6 +638,34 @@ export const api = {
       category_errors: { category: string; mistakes: number }[];
     }>('/api/ai/stats'),
 
+  /** owner 读取 AI 接口配置；只拿到掩码，完整 key 留在 NAS 上 */
+  aiConfig: () =>
+    request<{
+      configured: boolean;
+      key_masked: string | null;
+      base_url: string;
+      vision_model: string;
+      chat_model: string;
+      daily_limit: number;
+    }>('/api/admin/ai-config'),
+
+  /** 保存 AI Key / 兼容端点。api_key/base_url 传空字符串表示清除覆盖 */
+  saveAiConfig: (patch: {
+    api_key?: string;
+    base_url?: string;
+    daily_limit?: number;
+    clear_key?: boolean;
+  }) =>
+    request<{
+      ok: true;
+      configured: boolean;
+      key_masked: string | null;
+      base_url: string;
+      vision_model: string;
+      chat_model: string;
+      daily_limit: number;
+    }>('/api/admin/ai-config', { method: 'PUT', body: patch }),
+
   stats: () =>
     request<{ items: number; places: number; open_lends: number; lost: number }>('/api/stats'),
 

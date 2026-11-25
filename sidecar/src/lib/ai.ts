@@ -5,6 +5,7 @@
  * 不做决策、不写库。任何失败都返回 available:false，由调用方降级。
  */
 import { CATEGORIES } from './items.ts';
+import type { DB } from '../db/index.ts';
 
 export interface AiConfig {
   apiKey: string;
@@ -14,6 +15,80 @@ export interface AiConfig {
   embedModel: string;
   dailyLimit: number;
   timeoutMs: number;
+}
+
+/** 可以在设置页改的字段；其余仍由部署环境变量决定 */
+export type AiConfigOverrides = Partial<
+  Pick<AiConfig, 'apiKey' | 'baseUrl' | 'visionModel' | 'chatModel' | 'dailyLimit'>
+>;
+
+const AI_SETTINGS_KEY = 'ai_config';
+
+/**
+ * 读取设置页保存的 AI 配置。
+ *
+ * 数据库里可能被旧版本/手工改坏，直接 JSON.parse 会让整个 AI 接口 500；
+ * 这里只接受已知字段和正确类型，坏行当作没配置，继续回落到环境变量。
+ */
+export function readAiConfigOverrides(db: DB): AiConfigOverrides {
+  const row = db
+    .prepare('SELECT value FROM settings WHERE key = ?')
+    .get(AI_SETTINGS_KEY) as { value: string } | undefined;
+  if (!row) return {};
+
+  try {
+    const raw = JSON.parse(row.value) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const o = raw as Record<string, unknown>;
+    const out: AiConfigOverrides = {};
+    if (typeof o.apiKey === 'string' && o.apiKey.trim()) out.apiKey = o.apiKey.trim();
+    if (typeof o.baseUrl === 'string' && o.baseUrl.trim()) out.baseUrl = o.baseUrl.trim();
+    if (typeof o.visionModel === 'string' && o.visionModel.trim()) out.visionModel = o.visionModel.trim();
+    if (typeof o.chatModel === 'string' && o.chatModel.trim()) out.chatModel = o.chatModel.trim();
+    if (typeof o.dailyLimit === 'number' && Number.isFinite(o.dailyLimit) && o.dailyLimit >= 0) {
+      out.dailyLimit = Math.trunc(o.dailyLimit);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * 合并写设置。空字符串表示清除该覆盖项，重新回落到部署环境变量。
+ * 返回值是合并后的最终 overrides，方便接口直接回显。
+ */
+export function saveAiConfigOverrides(db: DB, patch: AiConfigOverrides): AiConfigOverrides {
+  const current = readAiConfigOverrides(db);
+  const next: AiConfigOverrides = { ...current };
+
+  const keys = ['apiKey', 'baseUrl', 'visionModel', 'chatModel', 'dailyLimit'] as const;
+  for (const key of keys) {
+    const value = patch[key];
+    if (value === undefined) continue;
+    if (typeof value === 'string') {
+      const text = value.trim();
+      if (text) next[key] = text;
+      else delete next[key];
+    } else if (key === 'dailyLimit' && typeof value === 'number') {
+      next.dailyLimit = Math.max(0, Math.trunc(value));
+    }
+  }
+
+  db.prepare(
+    'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+  ).run(AI_SETTINGS_KEY, JSON.stringify(next), Date.now());
+
+  return next;
+}
+
+/**
+ * 请求级配置：设置页覆盖优先，没配的字段仍用环境变量。
+ * 每次请求读一次 SQLite；配置只在设置页偶尔改，这个开销可以忽略。
+ */
+export function loadAiConfigForDb(db: DB, env: NodeJS.ProcessEnv = process.env): AiConfig {
+  return loadAiConfig(env, readAiConfigOverrides(db));
 }
 
 /**
@@ -31,15 +106,20 @@ function envNumber(raw: string | undefined, fallback: number, min = 0): number {
   return n;
 }
 
-export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig {
+export function loadAiConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  overrides: AiConfigOverrides = {},
+): AiConfig {
   return {
-    apiKey: env.AI_API_KEY ?? '',
-    baseUrl: (env.AI_BASE_URL ?? 'https://dashscope.aliyuncs.com/compatible-mode/v1').replace(/\/+$/, ''),
-    visionModel: env.AI_VISION_MODEL ?? 'qwen-vl-plus',
-    chatModel: env.AI_CHAT_MODEL ?? 'qwen-plus',
+    apiKey: overrides.apiKey !== undefined ? overrides.apiKey : (env.AI_API_KEY ?? ''),
+    baseUrl: (overrides.baseUrl ?? env.AI_BASE_URL ?? 'https://dashscope.aliyuncs.com/compatible-mode/v1').replace(/\/+$/, ''),
+    visionModel: overrides.visionModel ?? env.AI_VISION_MODEL ?? 'qwen-vl-plus',
+    chatModel: overrides.chatModel ?? env.AI_CHAT_MODEL ?? 'qwen-plus',
     embedModel: env.AI_EMBED_MODEL ?? 'text-embedding-v3',
     // 0 允许用来主动关闭 AI；NaN / 负数回落到默认额度
-    dailyLimit: envNumber(env.DAILY_AI_LIMIT, 300),
+    dailyLimit: overrides.dailyLimit !== undefined
+      ? overrides.dailyLimit
+      : envNumber(env.DAILY_AI_LIMIT, 300),
     timeoutMs: envNumber(env.AI_TIMEOUT_MS, 25_000, 1),
   };
 }

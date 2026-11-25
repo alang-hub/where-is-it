@@ -47,6 +47,15 @@ CREATE TABLE IF NOT EXISTS places (
 );
 CREATE INDEX IF NOT EXISTS idx_places_parent ON places(parent_id);
 
+-- ── 站点设置 ────────────────────────────────────────────
+-- 只存少量运行期可改的配置（当前是 AI 接口密钥/地址）。
+-- 密钥留在 NAS 的 SQLite 里，App 只回显掩码；不把 key 带到每台手机上。
+CREATE TABLE IF NOT EXISTS settings (
+  key         TEXT    PRIMARY KEY,
+  value       TEXT    NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+
 -- ── 物品 ────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS items (
   id              TEXT    PRIMARY KEY,

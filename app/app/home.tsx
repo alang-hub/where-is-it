@@ -27,7 +27,7 @@ import { useSync } from './src/sync';
  *
  * 信息层级按「打开 App 最可能想干什么」排：
  *   ① 问一句（搜索 / AI 对话）—— 找已有的东西
- *   ② 记一笔（拍照 / 打字）—— 放新的东西
+ *   ② 记一笔（打字 + 拍照）—— 放新的东西
  *   ③ 浏览（位置、全部记录）—— 没有明确目标时的兜底
  *
  * 全部记录按时间倒序铺开，缩略图 + 名字 + 位置三件套，
@@ -465,18 +465,18 @@ export default function HomeScreen() {
                 dark={dark}
                 icon="📦"
                 title="还什么都没放进去"
-                hint="拍照最快，但也可以直接打字——随便选一个开始"
+                hint="先打字写清楚是什么、放哪里，再拍一张照片留底"
               />
               <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
                 <PrimaryButton
-                  label="📷 拍一张"
-                  onPress={() => router.push('/scan')}
+                  label="✏️ 打字录入"
+                  onPress={() => router.push('/add-text')}
                   dark={dark}
                   style={{ flex: 1 }}
                 />
                 <GhostButton
-                  label="✏️ 打字录入"
-                  onPress={() => router.push('/add-text')}
+                  label="📷 拍照识别"
+                  onPress={() => router.push('/scan')}
                   dark={dark}
                   style={{ flex: 1 }}
                 />
@@ -539,7 +539,7 @@ export default function HomeScreen() {
         </View>
       </ScrollView>
 
-      {/* 底部主操作：拍照和打字并列，不强迫用户先拍照 */}
+      {/* 底部主操作：默认先打字，拍照识别放次要位置 */}
       <View style={styles.fabWrap} pointerEvents="box-none">
         <View
           style={[
@@ -549,26 +549,8 @@ export default function HomeScreen() {
         >
           <Pressable
             onPress={() => {
-              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-              router.push('/add-text');
-            }}
-            style={({ pressed }) => [
-              styles.fabSecondary,
-              { opacity: pressed ? 0.6 : 1 },
-            ]}
-            accessibilityRole="button"
-            accessibilityLabel="手动输入"
-          >
-            <Text style={{ fontSize: 17 }}>✏️</Text>
-            <Text style={{ color: p.text, fontSize: 14, fontWeight: '500', marginLeft: 6 }}>打字</Text>
-          </Pressable>
-
-          <View style={{ width: StyleSheet.hairlineWidth, height: 26, backgroundColor: p.border }} />
-
-          <Pressable
-            onPress={() => {
               Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-              router.push('/scan');
+              router.push('/add-text');
             }}
             style={({ pressed }) => [
               styles.fabPrimary,
@@ -578,10 +560,28 @@ export default function HomeScreen() {
               },
             ]}
             accessibilityRole="button"
-            accessibilityLabel="拍照入库"
+            accessibilityLabel="打字录入"
+          >
+            <Text style={{ fontSize: 17 }}>✏️</Text>
+            <Text style={{ color: '#FFF', fontSize: 14, fontWeight: '600', marginLeft: 6 }}>录入</Text>
+          </Pressable>
+
+          <View style={{ width: StyleSheet.hairlineWidth, height: 26, backgroundColor: p.border }} />
+
+          <Pressable
+            onPress={() => {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              router.push('/scan');
+            }}
+            style={({ pressed }) => [
+              styles.fabSecondary,
+              { opacity: pressed ? 0.6 : 1 },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel="拍照识别"
           >
             <Text style={{ fontSize: 17 }}>📷</Text>
-            <Text style={{ color: '#FFF', fontSize: 14, fontWeight: '600', marginLeft: 6 }}>拍照</Text>
+            <Text style={{ color: p.text, fontSize: 14, fontWeight: '500', marginLeft: 6 }}>拍照识别</Text>
           </Pressable>
         </View>
       </View>
