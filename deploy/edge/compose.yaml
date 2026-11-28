@@ -1,5 +1,6 @@
-# 公网入口：把 https://items.clzs.asia:8443 转到 bridge
+# 公网入口：把 https://items.clzs.asia:9443 转到 bridge
 #
+# 宿主机上 8080/8443 已被别的服务占用，所以对外用 9443。
 # 证书不在这里自动申请（DNS-01 需要插件），用 acme.sh 在 NAS 上签好，
 # 把 fullchain.pem / privkey.pem 放到 ./certs 即可。
 name: findthings
@@ -10,7 +11,7 @@ services:
     container_name: findthings-edge
     restart: unless-stopped
     ports:
-      - "${EDGE_PORT:-8443}:8443"
+      - "${EDGE_PORT:-9443}:9443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./certs:/certs:ro

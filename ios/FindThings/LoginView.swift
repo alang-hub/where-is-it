@@ -48,8 +48,8 @@ struct LoginView: View {
     private var serverSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle("服务器")
-            field(title: "局域网地址", placeholder: "192.168.1.10:8080", text: $lan)
-            field(title: "公网地址（可选）", placeholder: "items.clzs.asia:8443", text: $wan)
+            field(title: "局域网地址", placeholder: "192.168.6.66:18080", text: $lan)
+            field(title: "公网地址（可选）", placeholder: "items.clzs.asia:9443", text: $wan)
             Text("在家自动走局域网，出门走公网；两个都填最稳。")
                 .font(.caption2)
                 .foregroundColor(.secondary)

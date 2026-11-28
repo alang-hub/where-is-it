@@ -1,5 +1,5 @@
-# 只对外开 8443，桥接到内网 bridge:8080
-https://items.clzs.asia:8443 {
+# 只对外开 9443（8080/8443 已被 NAS 上其他服务占用），桥接到内网 bridge:8080
+https://items.clzs.asia:9443 {
 	tls /certs/fullchain.pem /certs/privkey.pem
 
 	encode gzip

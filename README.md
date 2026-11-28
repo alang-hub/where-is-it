@@ -16,8 +16,8 @@ iOS 原生 App（TrollStore 安装）+ 自建服务端（跑在自家 NAS 上）
 
 ```
 iPhone App（SwiftUI，TrollStore 装的 IPA）
-   ├─ 在家   http://192.168.x.x:8080     （局域网直连，传图最快）
-   └─ 外出   https://items.clzs.asia:8443 （IPv6 + DDNS + TLS）
+   ├─ 在家   http://192.168.x.x:18080     （局域网直连，传图最快）
+   └─ 外出   https://items.clzs.asia:9443 （IPv6 + DDNS + TLS）
                         │
         ┌───────────────▼──────────────────────────┐
         │ 飞牛 NAS · Docker                        │
@@ -26,7 +26,7 @@ iPhone App（SwiftUI，TrollStore 装的 IPA）
         │           │                              │
         │  homebox:7745         ← 物品/位置/照片/家庭组│
         │  ddns-go              ← IPv6 AAAA 自动更新  │
-        │  edge (Caddy)         ← 公网 8443 + 证书     │
+        │  edge (Caddy)         ← 公网 9443 + 证书     │
         └──────────────────────────────────────────┘
 ```
 
@@ -71,7 +71,7 @@ docker compose up -d --build
 
 **4. 登录**
 
-App 里填局域网地址（`192.168.x.x:8080`）和公网地址（`items.clzs.asia:8443`），用 HomeBox 的账号密码登录。在家自动走局域网，出门自动走公网。
+App 里填局域网地址（`192.168.x.x:18080`）和公网地址（`items.clzs.asia:9443`），用 HomeBox 的账号密码登录。在家自动走局域网，出门自动走公网。
 
 ## 功能
 

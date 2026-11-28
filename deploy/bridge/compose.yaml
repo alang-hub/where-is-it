@@ -28,8 +28,8 @@ services:
     volumes:
       - ./data:/data
     ports:
-      # 局域网：http://NAS的IP:8080；公网入口由反向代理转到这里
-      - "${BRIDGE_PORT:-8080}:8080"
+      # 局域网：http://NAS的IP:18080（8080 已被 nginx 占用）；公网入口由反向代理转到这里
+      - "${BRIDGE_PORT:-18080}:8080"
     networks:
       - findthings
 
