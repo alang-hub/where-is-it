@@ -30,6 +30,7 @@ tag 跑完会把 IPA 直接附到 Releases 页面，以后换手机直接从 Rel
 
 | 报错 | 原因 | 处理 |
 |---|---|---|
+| 任务 1~2 秒就失败，没有日志、没分配机器 | 私有仓库的 Actions 账单/额度限制（连 Linux 任务也会被拦） | 把仓库设为 public（公开仓库免费），或到 Settings → Billing 绑定支付方式/调高 spending limit |
 | `xcodegen: command not found` | brew 装失败 | 重跑一次；仍失败就在 workflow 里改用 `mint run yonaskolb/XcodeGen` |
 | `error: unable to find utility "xcodebuild"` | runner 镜像异常 | 把 `runs-on` 换成 `macos-15` 再试 |
 | `error: value of type 'X' has no member 'Y'` | Swift 代码写错 | 按报错的文件行号改，改完重跑 |

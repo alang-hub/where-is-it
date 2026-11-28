@@ -63,6 +63,8 @@ docker compose up -d --build
 
 推送到 GitHub → Actions → `Build unsigned IPA` → 等 10~20 分钟 → 下载 artifact `findthings-unsigned-ipa`。
 
+> 仓库必须保持 **public**。私有仓库的 macOS runner 需要绑定账单额度，否则任务会在 1 秒内失败且没有任何日志。
+
 **3. 装到手机**
 
 下载的 IPA 传到 iPhone → 文件 App 里长按 → 共享 → TrollStore → Install。永久有效，不会 7 天过期。
