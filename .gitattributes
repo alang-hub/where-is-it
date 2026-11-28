@@ -1,0 +1,15 @@
+# 统一按 LF 存储：NAS 是 Linux，Dockerfile / Caddyfile 带 CRLF 会出怪问题
+* text=auto
+
+*.py     text eol=lf
+*.yml    text eol=lf
+*.yaml   text eol=lf
+*.md     text eol=lf
+*.swift  text eol=lf
+*.sh     text eol=lf
+Dockerfile text eol=lf
+Caddyfile  text eol=lf
+
+*.ps1    text eol=crlf
+*.bat    text eol=crlf
+.gitattributes text eol=lf

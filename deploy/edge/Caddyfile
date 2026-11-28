@@ -1,0 +1,20 @@
+# 只对外开 8443，桥接到内网 bridge:8080
+https://items.clzs.asia:8443 {
+	tls /certs/fullchain.pem /certs/privkey.pem
+
+	encode gzip
+
+	# 照片有 30MB 上限，留一点余量
+	request_body {
+		max_size 40MB
+	}
+
+	reverse_proxy homebox-bridge:8080 {
+		header_up X-Real-IP {remote_host}
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+	}
+}

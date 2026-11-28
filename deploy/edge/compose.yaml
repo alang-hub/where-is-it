@@ -1,0 +1,24 @@
+# 公网入口：把 https://items.clzs.asia:8443 转到 bridge
+#
+# 证书不在这里自动申请（DNS-01 需要插件），用 acme.sh 在 NAS 上签好，
+# 把 fullchain.pem / privkey.pem 放到 ./certs 即可。
+name: findthings
+
+services:
+  edge:
+    image: caddy:2-alpine
+    container_name: findthings-edge
+    restart: unless-stopped
+    ports:
+      - "${EDGE_PORT:-8443}:8443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/certs:ro
+      - ./data:/data
+    networks:
+      - findthings
+
+networks:
+  findthings:
+    name: findthings
+    driver: bridge

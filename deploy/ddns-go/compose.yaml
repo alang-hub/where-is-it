@@ -1,0 +1,20 @@
+# IPv6 DDNS：把 NAS 的地址自动写成 items.clzs.asia 的 AAAA 记录
+#
+# 首次启动后打开 http://NAS的IP:9876 配置：
+#   1. 选择 DNS 服务商（阿里云 / 腾讯云 / DNSPod / Cloudflare / 华为云…）
+#   2. 填入 AccessKey / Secret（建议只授予 DNS 解析权限）
+#   3. 记录类型选 AAAA，域名填 items.clzs.asia
+#   4. 获取 IP 方式选「通过接口获取」或「网卡」，IPv6 选启用
+name: findthings
+
+services:
+  ddns-go:
+    image: jeessy/ddns-go:latest
+    container_name: ddns-go
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./data:/root
+    # host 模式下管理界面固定 9876，仅建议在局域网内访问

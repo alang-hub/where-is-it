@@ -1,0 +1,39 @@
+# 适配层：给 iOS 一套稳定契约，并承载中文检索与到期提醒
+#
+# 目录约定：
+#   findthings/
+#   ├── bridge/          ← 构建上下文
+#   └── deploy/bridge/   ← 本文件
+name: findthings
+
+services:
+  bridge:
+    build:
+      context: ../../bridge
+      dockerfile: Dockerfile
+    image: findthings-bridge:latest
+    container_name: homebox-bridge
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 容器内访问 HomeBox，用容器名而不是宿主机 IP
+      HOMEBOX_URL: ${HOMEBOX_URL:-http://homebox:7745}
+      BRIDGE_DB: /data/bridge.db
+      # 必填：会话与图片签名共用，一旦更换所有人需要重新登录
+      BRIDGE_SECRET: ${BRIDGE_SECRET:?请复制 .env.example 为 .env 并填写随机串}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-720}
+      REMINDER_WINDOW_DAYS: ${REMINDER_WINDOW_DAYS:-30}
+      MEDIA_TTL_SECONDS: ${MEDIA_TTL_SECONDS:-3600}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - ./data:/data
+    ports:
+      # 局域网：http://NAS的IP:8080；公网入口由反向代理转到这里
+      - "${BRIDGE_PORT:-8080}:8080"
+    networks:
+      - findthings
+
+networks:
+  findthings:
+    name: findthings
+    driver: bridge

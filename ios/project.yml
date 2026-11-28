@@ -1,0 +1,53 @@
+name: FindThings
+options:
+  bundleIdPrefix: asia.clzs
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  FindThings:
+    type: application
+    platform: iOS
+    sources:
+      - path: FindThings
+        excludes:
+          - Info.plist
+    info:
+      path: FindThings/Info.plist
+      properties:
+        CFBundleDisplayName: 东西放哪了
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        # 局域网是明文 HTTP（家里网段），公网仍然强制 HTTPS。
+        # AsyncImage 加载 http 图片也依赖这一项。
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        NSCameraUsageDescription: 拍下物品和它所在的位置，也可以扫二维码贴纸直达对应位置。
+        NSPhotoLibraryUsageDescription: 从相册挑照片记录物品，或者给已有记录换一张图。
+        NSPhotoLibraryAddUsageDescription: 把物品照片存回相册。
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: asia.clzs.findthings
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+schemes:
+  FindThings:
+    build:
+      targets:
+        FindThings: all
+    run:
+      config: Debug
+    archive:
+      config: Release

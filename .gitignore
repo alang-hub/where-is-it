@@ -1,52 +1,24 @@
-# 依赖
-node_modules/
-.pnpm-store/
-
-# 数据与运行时
-data/
-testdata*/
+# 运行时数据
+deploy/**/data/
 *.db
 *.db-wal
 *.db-shm
-certificates/
-certs/
 
-# 测试临时产物
-.test-images-tmp/
-test-tmp-images/
-*-test/
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
 
-# 环境变量（含密钥）
-.env
-.env.local
-deploy/.env
-
-# Expo / React Native
-.expo/
-dist/
-web-build/
-*.jks
-*.p8
-*.p12
-*.key
-*.mobileprovision
-*.orig.*
-
-# 构建产物
-app/ios/
-app/android/
-build/
+# Xcode / XcodeGen
+ios/*.xcodeproj/
+ios/FindThings/Info.plist
+ios/build/
+DerivedData/
 *.ipa
-*.xcarchive
-Payload/
 
-# 日志与临时
-*.log
+# 历史分支遗留的 Node 产物
+node_modules/
+
 .DS_Store
 Thumbs.db
-
-# 编辑器
-.vscode/
-.idea/
-dist/
-build-out/
